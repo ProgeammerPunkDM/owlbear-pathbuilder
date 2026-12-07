@@ -2,8 +2,10 @@ import OBR from "@owlbear-rodeo/sdk";
 import "./style.css";
 import { ABILITIES, PROF_RANKS, PROF_NAMES, parseBuild, computeCharacter, extractPathbuilderId } from "./pathbuilder.js";
 import { rollDie, rollFormula, leadingFormula, fmtMod } from "./dice.js";
-
-import { LINK_KEY, ROLL_CHANNEL, PARTY_PREFIX, STORE_KEY, loadStore } from "./shared.js";
+import {
+  NS, LINK_KEY, ROLL_CHANNEL, CHAR_PREFIX, OLD_PARTY_PREFIX, OLD_STORE_KEY,
+  getBuild, setBuild, removeBuild, getActive, setActive, legacyChars, rosterFrom, hpState,
+} from "./shared.js";
 
 // ?token=<id> — окно открыто из контекстного меню токена
 const TOKEN_ID = new URLSearchParams(location.search).get("token");
@@ -12,23 +14,55 @@ const app = document.getElementById("app");
 const inOBR = OBR.isAvailable;
 
 // ---------- состояние ----------
-const ctx = { playerId: "local", playerName: "Игрок", role: "PLAYER" };
-let store = loadStore();
-let ui = { tab: store.active ? "main" : "import", hidden: false, skillFilter: "", log: [], status: "", busy: false };
-let party = {};
-let foreign = null; // привязка чужого (или не найденного здесь) персонажа для окна токена
+// Вне Owlbear (локальная отладка) считаем себя ГМ.
+const debugRole = new URLSearchParams(location.search).get("as") === "player" ? "PLAYER" : "GM";
+const ctx = { playerId: "local", playerName: "Игрок", role: inOBR ? "PLAYER" : debugRole, players: [] };
+let roster = {}; // id -> запись персонажа в комнате
+let ui = { tab: "main", hidden: false, skillFilter: "", log: [], status: "", busy: false };
+let foreign = null; // окно токена чужого персонажа: { charId, name }
+const computed = new Map();
 
-function saveStore() {
-  localStorage.setItem(STORE_KEY, JSON.stringify(store));
+const isGM = () => ctx.role === "GM";
+const canSee = (rec) => !!rec && (isGM() || rec.owner === ctx.playerId);
+const byName = (a, b) => a.name.localeCompare(b.name);
+const visible = () => Object.values(roster).filter(canSee).sort(byName);
+
+function activeRec() {
+  let id = getActive();
+  if (!canSee(roster[id])) {
+    id = visible()[0]?.id || null;
+    setActive(id);
+  }
+  return id ? roster[id] : null;
 }
-function activeEntry() {
-  return store.active ? store.chars[store.active] : null;
+function charOf(rec) {
+  const b = rec && getBuild(rec.id);
+  if (!b) return null;
+  const hit = computed.get(rec.id);
+  if (hit && hit.v === b.v) return hit.c;
+  const c = computeCharacter(b.build);
+  computed.set(rec.id, { v: b.v, c });
+  return c;
 }
-function activeChar() {
-  const e = activeEntry();
-  if (!e) return null;
-  if (!e._c) Object.defineProperty(e, "_c", { value: computeCharacter(e.build), enumerable: false, writable: true });
-  return e._c;
+const activeChar = () => charOf(activeRec());
+
+// ---------- запись в комнату ----------
+async function saveRec(rec) {
+  roster[rec.id] = rec;
+  render();
+  if (inOBR) {
+    try {
+      await OBR.room.setMetadata({ [CHAR_PREFIX + rec.id]: rec });
+    } catch (err) {
+      notify("Не удалось сохранить в комнату: " + err.message, "ERROR");
+    }
+  }
+}
+function updateState(fn) {
+  const rec = structuredClone(activeRec());
+  if (!rec) return;
+  fn(rec.st, rec);
+  saveRec(rec);
 }
 
 // ---------- утилиты ----------
@@ -44,28 +78,20 @@ async function notify(text, variant = "DEFAULT") {
 
 // ---------- броски ----------
 async function sendRoll(text, variant) {
-  ui.log.unshift({ text, hidden: ui.hidden, t: Date.now() });
+  ui.log.unshift({ text, hidden: ui.hidden });
   ui.log = ui.log.slice(0, 30);
   render();
   await notify(ui.hidden ? "🔒 " + text : text, variant);
-  if (inOBR) {
-    await OBR.broadcast.sendMessage(
-      ROLL_CHANNEL,
-      { text, hidden: ui.hidden, from: ctx.playerName },
-      { destination: "REMOTE" }
-    );
-  }
+  if (inOBR) await OBR.broadcast.sendMessage(ROLL_CHANNEL, { text, hidden: ui.hidden, variant }, { destination: "REMOTE" });
 }
 
 function rollCheck(label, mod) {
   const c = activeChar();
   const d = rollDie(20);
-  const total = d + mod;
-  let tag = "";
-  let variant = "DEFAULT";
+  let tag = "", variant = "DEFAULT";
   if (d === 20) { tag = " — НАТ. 20!"; variant = "SUCCESS"; }
   if (d === 1) { tag = " — нат. 1"; variant = "ERROR"; }
-  sendRoll(`${c?.name ?? ctx.playerName}: ${label} — 🎲${d} ${fmtMod(mod)} = ${total}${tag}`, variant);
+  sendRoll(`${c?.name ?? ctx.playerName}: ${label} — 🎲${d} ${fmtMod(mod)} = ${d + mod}${tag}`, variant);
 }
 
 function rollDamage(label, formula, extras = [], crit = false) {
@@ -77,84 +103,45 @@ function rollDamage(label, formula, extras = [], crit = false) {
   for (const ex of extras) {
     const f = leadingFormula(ex);
     const r = f && rollFormula(f);
-    if (r) {
-      total += r.total;
-      bits.push(`${r.total} ${ex.replace(f, "").trim()} (${r.text})`);
-    } else bits.push(ex);
+    if (r) { total += r.total; bits.push(`${r.total} ${ex.replace(f, "").trim()} (${r.text})`); }
+    else bits.push(ex);
   }
   if (crit) total *= 2;
-  sendRoll(
-    `${c?.name ?? ctx.playerName}: урон ${label}${crit ? " (КРИТ ×2)" : ""} — ${total}  [${bits.join(" + ")}]`,
-    crit ? "WARNING" : "DEFAULT"
-  );
-}
-
-// ---------- группа (метаданные комнаты) ----------
-function summary(entry) {
-  const c = computeCharacter(entry.build);
-  return {
-    player: ctx.playerName,
-    name: c.name,
-    level: c.level,
-    className: c.className,
-    ancestry: c.ancestry,
-    hp: entry.hp,
-    hpMax: c.hpMax,
-    temp: entry.temp || 0,
-    ac: c.ac,
-    perception: c.perception.value,
-    fort: c.saves.fortitude.value,
-    ref: c.saves.reflex.value,
-    will: c.saves.will.value,
-    classDC: c.classDC,
-    speed: c.speed,
-    hero: entry.hero ?? 1,
-    updated: Date.now(),
-  };
-}
-
-let publishTimer = null;
-function publish() {
-  if (!inOBR) return;
-  clearTimeout(publishTimer);
-  publishTimer = setTimeout(async () => {
-    const e = activeEntry();
-    try {
-      await OBR.room.setMetadata({ [PARTY_PREFIX + ctx.playerId]: e ? summary(e) : undefined });
-    } catch (err) {
-      console.error(err);
-    }
-  }, 400);
-}
-
-function readParty(meta) {
-  party = {};
-  for (const [k, v] of Object.entries(meta || {})) if (k.startsWith(PARTY_PREFIX) && v) party[k.slice(PARTY_PREFIX.length)] = v;
+  sendRoll(`${c?.name ?? ctx.playerName}: урон ${label}${crit ? " (КРИТ ×2)" : ""} — ${total}  [${bits.join(" + ")}]`,
+    crit ? "WARNING" : "DEFAULT");
 }
 
 // ---------- импорт ----------
-function addCharacter(raw, pbId) {
+function summaryOf(c) {
+  return {
+    hpMax: c.hpMax, ac: c.ac, perception: c.perception.value, fort: c.saves.fortitude.value,
+    ref: c.saves.reflex.value, will: c.saves.will.value, classDC: c.classDC, speed: c.speed,
+  };
+}
+
+function addCharacter(raw, pbId, carry) {
   const build = parseBuild(raw);
   const c = computeCharacter(build);
-  const id = pbId ? "pb" + pbId : "c" + Date.now();
-  const prev = store.chars[id];
-  store.chars[id] = {
-    build,
-    pbId: pbId || null,
-    hp: prev ? Math.min(prev.hp, c.hpMax) : c.hpMax,
-    temp: prev?.temp || 0,
-    hero: prev?.hero ?? 1,
-    slotsUsed: prev?.slotsUsed || {},
-    focusUsed: prev?.focusUsed || 0,
-    importedAt: Date.now(),
+  const id = pbId ? "pb" + pbId : carry?.id || "c" + Date.now();
+  const prev = roster[id];
+  const v = Date.now();
+  setBuild(id, v, build);
+  const mineByDefault = !isGM();
+  const st = prev?.st || carry?.st || { hp: c.hpMax, temp: 0, hero: 1, slotsUsed: {}, focusUsed: 0 };
+  const rec = {
+    id, v, pbId: pbId || null,
+    name: c.name, level: c.level, className: c.className, ancestry: c.ancestry,
+    owner: prev ? prev.owner : mineByDefault ? ctx.playerId : null,
+    ownerName: prev ? prev.ownerName : mineByDefault ? ctx.playerName : "",
+    createdBy: prev?.createdBy || ctx.playerId,
+    sum: summaryOf(c),
+    st: { ...st, hp: Math.min(st.hp, c.hpMax) },
   };
-  store.active = id;
-  saveStore();
-  publish();
+  setActive(id);
   ui.tab = "main";
   ui.status = "";
-  render();
-  notify(`Персонаж «${c.name}» загружен`, "SUCCESS");
+  saveRec(rec);
+  notify(`Персонаж «${c.name}» ${prev ? "обновлён" : "добавлен в комнату"}`, "SUCCESS");
 }
 
 async function importById(input) {
@@ -163,63 +150,189 @@ async function importById(input) {
     ui.status = "Не нашёл ID. Вставьте ссылку вида pathbuilder2e.com/json.php?id=123456 или само число.";
     return render();
   }
-  ui.busy = true;
-  ui.status = "Загружаю…";
-  render();
+  ui.busy = true; ui.status = "Загружаю…"; render();
   try {
     const res = await fetch(`https://pathbuilder2e.com/json.php?id=${id}`);
     if (!res.ok) throw new Error("HTTP " + res.status);
     addCharacter(await res.json(), id);
   } catch (err) {
-    ui.status =
-      `Не получилось скачать напрямую (${err.message}). Откройте ссылку в браузере, сохраните страницу как .json ` +
+    ui.status = `Не получилось скачать напрямую (${err.message}). Откройте ссылку в браузере, сохраните страницу как .json ` +
       `(или скопируйте весь текст) и загрузите файлом / вставьте ниже.`;
   } finally {
-    ui.busy = false;
-    render();
+    ui.busy = false; render();
   }
+}
+
+function migrateLegacy(id) {
+  const all = JSON.parse(localStorage.getItem(OLD_STORE_KEY) || "{}");
+  const old = all.chars?.[id];
+  if (!old) return;
+  addCharacter(old.build, old.pbId, {
+    id, st: { hp: old.hp, temp: old.temp || 0, hero: old.hero ?? 1, slotsUsed: old.slotsUsed || {}, focusUsed: old.focusUsed || 0 },
+  });
+  delete all.chars[id];
+  localStorage.setItem(OLD_STORE_KEY, JSON.stringify(all));
+}
+
+function deleteChar(id) {
+  if (!confirm("Удалить персонажа из комнаты? Прогресс будет потерян.")) return;
+  delete roster[id];
+  removeBuild(id);
+  if (inOBR) OBR.room.setMetadata({ [CHAR_PREFIX + id]: undefined });
+  render();
 }
 
 // ---------- отрисовка ----------
 const TABS = [
-  ["main", "Лист"],
-  ["skills", "Навыки"],
-  ["attacks", "Атаки"],
-  ["spells", "Магия"],
-  ["feats", "Черты"],
-  ["gear", "Вещи"],
-  ["party", "Группа"],
-  ["import", "⚙"],
+  ["main", "Лист"], ["skills", "Навыки"], ["attacks", "Атаки"], ["spells", "Магия"],
+  ["feats", "Черты"], ["gear", "Вещи"], ["party", "Группа"], ["chars", "⚙"],
 ];
 
 function render() {
   if (foreign) return renderForeign();
-  const c = activeChar();
-  const e = activeEntry();
+  const rec = activeRec();
+  const c = charOf(rec);
   const scroll = document.querySelector(".content")?.scrollTop || 0;
-  const tabs = TABS.filter(([k]) => c || k === "import" || k === "party")
+  const sheetTabs = new Set(["main", "skills", "attacks", "spells", "feats", "gear"]);
+  if (sheetTabs.has(ui.tab) && !c) ui.tab = rec ? "main" : "chars";
+  const tabs = TABS.filter(([k]) => c || !sheetTabs.has(k))
     .filter(([k]) => k !== "spells" || (c && (c.casters.length || c.focus.length)))
-    .map(([k, l]) => `<button class="tab ${ui.tab === k ? "on" : ""}" data-tab="${k}">${l}</button>`)
+    .map(([k, l]) => `<button class="tab ${ui.tab === k ? "on" : ""}" data-tab="${k}" ${k === "chars" ? `title="Персонажи"` : ""}>${l}</button>`)
     .join("");
 
-  let body = "";
-  if (ui.tab === "import" || (!c && ui.tab !== "party")) body = renderImport();
+  let body;
+  if (ui.tab === "chars") body = renderChars();
   else if (ui.tab === "party") body = renderParty();
+  else if (!c) body = renderWaiting(rec);
   else if (ui.tab === "skills") body = renderSkills(c);
   else if (ui.tab === "attacks") body = renderAttacks(c);
-  else if (ui.tab === "spells") body = renderSpells(c, e);
+  else if (ui.tab === "spells") body = renderSpells(c, rec.st);
   else if (ui.tab === "feats") body = renderFeats(c);
   else if (ui.tab === "gear") body = renderGear(c);
-  else body = renderMain(c, e);
+  else body = renderMain(c, rec.st);
 
   app.innerHTML = `
-    ${c ? renderHeader(c, e) : `<div class="header"><div class="title">Pathfinder 2e · Pathbuilder</div></div>`}
+    ${c ? renderHeader(c, rec.st) : `<div class="header"><div class="title">Pathfinder 2e · Pathbuilder</div>
+      <div class="sub">${isGM() ? "Вы ГМ" : esc(ctx.playerName)}</div></div>`}
     <nav class="tabs">${tabs}</nav>
     <div class="content">${body}</div>
-    ${renderLog()}
-  `;
+    ${renderLog()}`;
   const content = document.querySelector(".content");
   if (content) content.scrollTop = scroll;
+}
+
+function renderWaiting(rec) {
+  if (!rec) return `<p class="muted">Нет персонажа.</p>`;
+  return `<div class="card"><div class="wname">${esc(rec.name)}</div>
+    <p class="muted">Получаю лист персонажа… Он передаётся из браузера ГМ, поэтому ГМ должен быть в комнате.
+    После первой загрузки лист сохранится у вас.</p></div>`;
+}
+
+function healthHtml(rec) {
+  const max = rec.sum.hpMax;
+  if (canSee(rec)) {
+    const pct = Math.max(0, Math.min(100, (rec.st.hp / max) * 100));
+    return `<div class="hpbar small"><div class="fill" style="width:${pct}%"></div>
+      <span>ОЗ ${rec.st.hp}/${max}${rec.st.temp ? ` +${rec.st.temp}` : ""} · ${hpState(rec.st.hp, max).label}</span></div>`;
+  }
+  const s = hpState(rec.st.hp, max);
+  return `<div class="state ${s.cls}">${s.label}</div>`;
+}
+
+function partyCard(rec) {
+  const p = rec.sum;
+  const who = rec.owner ? esc(rec.ownerName || "игрок") : `<i>не выдан</i>`;
+  return `<div class="card party">
+    <div class="title-row"><div><b>${esc(rec.name)}</b>
+      <span class="muted small">${esc(rec.ancestry)} ${esc(rec.className)} ${rec.level} · ${who}</span></div></div>
+    ${healthHtml(rec)}
+    <div class="pills">
+      <span class="pill">КБ ${p.ac}</span><span class="pill">Восп ${fmtMod(p.perception)}</span>
+      <span class="pill">Стк ${fmtMod(p.fort)}</span><span class="pill">Реа ${fmtMod(p.ref)}</span><span class="pill">Вол ${fmtMod(p.will)}</span>
+      <span class="pill">КС ${p.classDC}</span><span class="pill">${p.speed} фт</span><span class="pill">Героя: ${rec.st.hero ?? 1}</span>
+    </div></div>`;
+}
+
+function renderParty() {
+  if (!inOBR && !Object.keys(roster).length) return `<p class="muted">Группа видна внутри Owlbear Rodeo.</p>`;
+  const list = Object.values(roster).filter((r) => isGM() || r.owner).sort(byName);
+  if (!list.length) return `<p class="muted">В комнате пока нет персонажей.</p>`;
+  return list.map(partyCard).join("");
+}
+
+function renderForeign() {
+  const rec = roster[foreign.charId];
+  app.innerHTML = `<div class="header"><div class="title">${esc(rec?.name || foreign.name || "Персонаж")}</div>
+    <div class="sub">Привязан к токену${rec?.owner ? " · " + esc(rec.ownerName) : ""}</div></div>
+    <div class="content">${rec ? partyCard(rec) : `<p class="muted">Этого персонажа нет в комнате (его удалили или он из старой версии).</p>`}</div>`;
+}
+
+function ownerSelect(rec) {
+  const opts = [`<option value="">— никому —</option>`];
+  const seen = new Set();
+  for (const p of ctx.players) {
+    if (p.role === "GM" || seen.has(p.id)) continue;
+    seen.add(p.id);
+    opts.push(`<option value="${esc(p.id)}" ${rec.owner === p.id ? "selected" : ""}>${esc(p.name)}</option>`);
+  }
+  if (rec.owner && !seen.has(rec.owner)) {
+    opts.push(`<option value="${esc(rec.owner)}" selected>${esc(rec.ownerName || "игрок")} (не в сети)</option>`);
+  }
+  return `<select data-owner="${esc(rec.id)}" title="Кто из игроков может открыть этого персонажа">${opts.join("")}</select>`;
+}
+
+function renderChars() {
+  const list = visible();
+  const active = activeRec()?.id;
+  const rows = list.map((rec) => {
+    const has = !!getBuild(rec.id);
+    const canDelete = isGM() || rec.createdBy === ctx.playerId;
+    return `<div class="char-row ${rec.id === active ? "active" : ""}">
+      <div class="char-main">
+        <button class="link" data-select="${esc(rec.id)}">${esc(rec.name)}</button>
+        <span class="muted small">${esc(rec.className)} ${rec.level}${has ? "" : " · лист загружается…"}</span>
+      </div>
+      <div class="char-tools">
+        ${isGM() ? ownerSelect(rec) : ""}
+        ${rec.pbId && (isGM() || rec.createdBy === ctx.playerId) ? `<button class="mini" data-refresh="${esc(rec.pbId)}" title="Обновить из Pathbuilder (прогресс сохранится)">⟳</button>` : ""}
+        ${canDelete ? `<button class="mini" data-delete="${esc(rec.id)}" title="Удалить из комнаты">🗑</button>` : ""}
+      </div></div>`;
+  }).join("");
+
+  const legacy = Object.entries(legacyChars()).filter(([id]) => !roster[id]);
+  const legacyHtml = legacy.length
+    ? `<div class="card"><div class="wname">Персонажи из прошлой версии (только в этом браузере)</div>
+        ${legacy.map(([id, ch]) => `<div class="feat"><span class="name">${esc(ch.build?.name)}</span>
+          <button class="mini" data-migrate="${esc(id)}">Добавить в комнату</button></div>`).join("")}</div>`
+    : "";
+
+  const intro = isGM()
+    ? `<p class="muted small">Загрузите персонажей заранее и выдайте каждого игроку в списке справа.
+       Персонажи и их прогресс хранятся в комнате и не пропадают при смене сцены.</p>`
+    : list.length ? "" : `<div class="card"><b>ГМ ещё не выдал вам персонажа.</b>
+       <span class="muted small">Когда выдаст, он появится здесь. Можно и загрузить своего ниже.</span></div>`;
+
+  return `${intro}
+    ${list.length ? `<div class="card"><div class="wname">${isGM() ? "Персонажи комнаты" : "Мои персонажи"}</div>${rows}</div>` : ""}
+    ${legacyHtml}
+    <details class="card" ${isGM() && !list.length ? "open" : ""}>
+      <summary class="wname">Добавить из Pathbuilder 2e</summary>
+      <ol class="small muted howto">
+        <li>В Pathbuilder: меню → <b>Export</b> → <b>Export JSON</b>.</li>
+        <li>Скопируйте ссылку (или 6-значный ID) и вставьте сюда.</li>
+      </ol>
+      <div class="custom">
+        <input id="pbId" placeholder="https://pathbuilder2e.com/json.php?id=123456"/>
+        <button data-action="import-id" ${ui.busy ? "disabled" : ""}>Загрузить</button>
+      </div>
+      <div class="or">или файлом .json</div>
+      <input type="file" id="pbFile" accept=".json,application/json,text/plain"/>
+      <div class="or">или вставьте текст JSON</div>
+      <textarea id="pbText" rows="3" placeholder='{"success":true,"build":{...}}'></textarea>
+      <button data-action="import-text">Импортировать текст</button>
+      ${ui.status ? `<div class="status">${esc(ui.status)}</div>` : ""}
+    </details>
+    <p class="muted small">Привязка к токену: выберите персонажа, затем правый клик по токену → «Привязать персонажа PF2».</p>`;
 }
 
 function renderHeader(c, e) {
@@ -412,80 +525,6 @@ function renderGear(c) {
   return `<div class="card">${money}</div><div class="card">${items || `<span class="muted">Пусто</span>`}</div>`;
 }
 
-function partyCard(pid, p) {
-  const pct = Math.max(0, Math.min(100, (p.hp / p.hpMax) * 100));
-  return `<div class="card party">
-    <div class="title-row"><div><b>${esc(p.name)}</b> <span class="muted small">${esc(p.ancestry)} ${esc(p.className)} ${p.level} · ${esc(p.player)}</span></div>
-    ${ctx.role === "GM" && pid !== ctx.playerId ? `<button class="mini" data-remove="${esc(pid)}" title="Убрать из списка">×</button>` : ""}</div>
-    <div class="hpbar small"><div class="fill" style="width:${pct}%"></div><span>ОЗ ${p.hp}/${p.hpMax}${p.temp ? ` +${p.temp}` : ""}</span></div>
-    <div class="pills">
-      <span class="pill">КБ ${p.ac}</span><span class="pill">Восп ${fmtMod(p.perception)}</span>
-      <span class="pill">Стк ${fmtMod(p.fort)}</span><span class="pill">Реа ${fmtMod(p.ref)}</span><span class="pill">Вол ${fmtMod(p.will)}</span>
-      <span class="pill">КС ${p.classDC}</span><span class="pill">${p.speed} фт</span><span class="pill">Героя: ${p.hero}</span>
-    </div></div>`;
-}
-
-function renderForeign() {
-  const p = party[foreign.playerId];
-  const mine = foreign.playerId === ctx.playerId;
-  let body;
-  if (p && (p.name === foreign.name || !foreign.name)) body = partyCard(foreign.playerId, p);
-  else if (p) body = `<p class="muted">Сейчас у игрока ${esc(foreign.playerName || "")} активен другой персонаж:</p>` + partyCard(foreign.playerId, p);
-  else body = `<p class="muted">Нет данных: игрок ${esc(foreign.playerName || "")} не в сети или не открывал расширение.</p>`;
-  if (mine) body += `<p class="muted small">Полный лист «${esc(foreign.name)}» хранится в другом браузере. Импортируйте персонажа здесь, чтобы видеть его целиком.</p>`;
-  app.innerHTML = `<div class="header"><div class="title">${esc(foreign.name || "Персонаж")}</div>
-    <div class="sub">Привязан к токену · ${esc(foreign.playerName || "")}</div></div>
-    <div class="content">${body}</div>`;
-}
-
-function renderParty() {
-  const list = Object.entries(party);
-  if (!inOBR) return `<p class="muted">Группа видна только внутри Owlbear Rodeo.</p>`;
-  if (!list.length) return `<p class="muted">Пока никто не загрузил персонажа.</p>`;
-  return list
-    .sort((a, b) => a[1].name.localeCompare(b[1].name))
-    .map(([pid, p]) => partyCard(pid, p))
-    .join("");
-}
-
-function renderImport() {
-  const chars = Object.entries(store.chars);
-  const listHtml = chars.length
-    ? `<div class="card"><div class="wname">Мои персонажи</div>${chars
-        .map(([id, ch]) => {
-          const c = computeCharacter(ch.build);
-          return `<div class="feat char-row ${id === store.active ? "active" : ""}">
-            <button class="link" data-select="${id}">${esc(c.name)}</button>
-            <span class="muted small">${esc(c.className)} ${c.level}</span>
-            ${ch.pbId ? `<button class="mini" data-refresh="${ch.pbId}" title="Обновить из Pathbuilder">⟳</button>` : ""}
-            <button class="mini" data-delete="${id}" title="Удалить">🗑</button></div>`;
-        })
-        .join("")}</div>`
-    : "";
-  return `
-    ${listHtml}
-    <div class="card">
-      <div class="wname">Импорт из Pathbuilder 2e</div>
-      <ol class="small muted howto">
-        <li>В Pathbuilder: меню → <b>Export</b> → <b>Export JSON</b>.</li>
-        <li>Скопируйте ссылку (или 6-значный ID) и вставьте сюда.</li>
-      </ol>
-      <div class="custom">
-        <input id="pbId" placeholder="https://pathbuilder2e.com/json.php?id=123456"/>
-        <button data-action="import-id" ${ui.busy ? "disabled" : ""}>Загрузить</button>
-      </div>
-      <div class="or">или файлом .json</div>
-      <input type="file" id="pbFile" accept=".json,application/json,text/plain"/>
-      <div class="or">или вставьте текст JSON</div>
-      <textarea id="pbText" rows="4" placeholder='{"success":true,"build":{...}}'></textarea>
-      <button data-action="import-text">Импортировать текст</button>
-      ${ui.status ? `<div class="status">${esc(ui.status)}</div>` : ""}
-    </div>
-    <p class="muted small">Привязка к токену: правый клик по своему токену → «Привязать персонажа PF2».
-      Потом там же «Лист персонажа PF2» откроет лист прямо у токена.</p>
-    <p class="muted small">Персонажи хранятся в этом браузере. Краткая сводка (ОЗ, КБ, спасброски) публикуется для группы в комнате.</p>`;
-}
-
 function renderLog() {
   if (!ui.log.length) return "";
   return `<div class="log">${ui.log
@@ -496,31 +535,23 @@ function renderLog() {
 
 // ---------- события ----------
 function changeHp(kind) {
-  const e = activeEntry();
   const c = activeChar();
-  const input = document.getElementById("hpDelta");
-  const n = Math.abs(parseInt(input?.value, 10));
-  if (!n) return;
-  if (kind === "dmg") {
-    let rest = n;
-    if (e.temp) {
-      const t = Math.min(e.temp, rest);
-      e.temp -= t;
-      rest -= t;
-    }
-    e.hp = Math.max(0, e.hp - rest);
-  } else if (kind === "heal") e.hp = Math.min(c.hpMax, e.hp + n);
-  else if (kind === "temp") e.temp = Math.max(e.temp || 0, n);
-  saveStore();
-  publish();
-  render();
+  const n = Math.abs(parseInt(document.getElementById("hpDelta")?.value, 10));
+  if (!n || !c) return;
+  updateState((s) => {
+    if (kind === "dmg") {
+      let rest = n;
+      if (s.temp) { const t = Math.min(s.temp, rest); s.temp -= t; rest -= t; }
+      s.hp = Math.max(0, s.hp - rest);
+    } else if (kind === "heal") s.hp = Math.min(c.hpMax, s.hp + n);
+    else if (kind === "temp") s.temp = Math.max(s.temp || 0, n);
+  });
 }
 
 app.addEventListener("click", (ev) => {
   const t = ev.target.closest("button, a, input[type=checkbox]");
   if (!t) return;
   const d = t.dataset;
-  const e = activeEntry();
 
   if (d.tab) { ui.tab = d.tab; return render(); }
   if (d.roll !== undefined && d.mod !== undefined) return rollCheck(d.roll, Number(d.mod));
@@ -530,41 +561,35 @@ app.addEventListener("click", (ev) => {
   }
   if (d.slot) {
     const n = Number(d.n);
-    const used = e.slotsUsed[d.slot] || 0;
-    e.slotsUsed[d.slot] = n < used ? n : n + 1;
-    saveStore();
-    return render();
+    return updateState((s) => {
+      s.slotsUsed ||= {};
+      const used = s.slotsUsed[d.slot] || 0;
+      s.slotsUsed[d.slot] = n < used ? n : n + 1;
+    });
   }
   if (d.focus !== undefined) {
     const max = activeChar().focusPoints;
     const k = Number(d.focus);
-    const avail = max - (e.focusUsed || 0);
-    e.focusUsed = max - (k < avail ? k : k + 1);
-    saveStore();
-    return render();
+    return updateState((s) => {
+      const avail = max - (s.focusUsed || 0);
+      s.focusUsed = max - (k < avail ? k : k + 1);
+    });
   }
-  if (d.select) { store.active = d.select; saveStore(); publish(); ui.tab = "main"; return render(); }
-  if (d.delete) {
-    if (!confirm("Удалить персонажа из этого браузера?")) return;
-    delete store.chars[d.delete];
-    if (store.active === d.delete) store.active = Object.keys(store.chars)[0] || null;
-    saveStore(); publish(); return render();
-  }
+  if (d.select) { setActive(d.select); ui.tab = "main"; return render(); }
+  if (d.delete) return deleteChar(d.delete);
   if (d.refresh) return importById(d.refresh);
-  if (d.remove) { OBR.room.setMetadata({ [PARTY_PREFIX + d.remove]: undefined }); return; }
+  if (d.migrate) return migrateLegacy(d.migrate);
 
   switch (d.action) {
     case "hidden": ui.hidden = t.checked; return;
     case "dmg": case "heal": case "temp": return changeHp(d.action);
     case "hero-": case "hero+":
-      e.hero = Math.max(0, Math.min(3, (e.hero ?? 1) + (d.action === "hero+" ? 1 : -1)));
-      saveStore(); publish(); return render();
+      return updateState((s) => { s.hero = Math.max(0, Math.min(3, (s.hero ?? 1) + (d.action === "hero+" ? 1 : -1))); });
     case "rest":
-      e.hp = activeChar().hpMax; e.temp = 0; e.slotsUsed = {}; e.focusUsed = 0;
-      saveStore(); publish(); render();
+      updateState((s) => { s.hp = activeChar().hpMax; s.temp = 0; s.slotsUsed = {}; s.focusUsed = 0; });
       return notify("Длительный отдых: ОЗ, ячейки и фокус восстановлены", "SUCCESS");
     case "refocus":
-      e.focusUsed = Math.max(0, (e.focusUsed || 0) - 1); saveStore(); return render();
+      return updateState((s) => { s.focusUsed = Math.max(0, (s.focusUsed || 0) - 1); });
     case "custom": {
       const f = document.getElementById("customFormula").value;
       const r = rollFormula(f);
@@ -597,17 +622,29 @@ app.addEventListener("input", (ev) => {
 });
 
 app.addEventListener("change", async (ev) => {
-  if (ev.target.id !== "pbFile") return;
-  const file = ev.target.files?.[0];
+  const t = ev.target;
+  if (t.dataset.owner) {
+    const rec = structuredClone(roster[t.dataset.owner]);
+    rec.owner = t.value || null;
+    rec.ownerName = ctx.players.find((p) => p.id === t.value)?.name || (t.value ? rec.ownerName : "");
+    saveRec(rec);
+    if (rec.owner) notify(`«${rec.name}» выдан игроку ${rec.ownerName}`, "SUCCESS");
+    return;
+  }
+  if (t.id !== "pbFile") return;
+  const file = t.files?.[0];
   if (!file) return;
   try {
-    const text = await file.text();
-    const json = JSON.parse(text);
-    addCharacter(json);
+    addCharacter(JSON.parse(await file.text()));
   } catch (err) {
     ui.status = "Ошибка чтения файла: " + err.message;
     render();
   }
+});
+
+// Полный лист приходит в фоне (background.js) и кладётся в localStorage
+window.addEventListener("storage", (e) => {
+  if (e.key?.startsWith(NS)) render();
 });
 
 // ---------- тема ----------
@@ -622,21 +659,10 @@ function applyTheme(theme) {
   document.documentElement.dataset.mode = theme.mode.toLowerCase();
 }
 
-// ---------- привязка к токенам ----------
+// ---------- токены ----------
 async function linkOf(itemId) {
   const [item] = await OBR.scene.items.getItems([itemId]);
   return item?.metadata?.[LINK_KEY] || null;
-}
-
-async function openFromToken(itemId) {
-  const link = await linkOf(itemId);
-  if (link && link.playerId === ctx.playerId && store.chars[link.charId]) {
-    store.active = link.charId;
-    saveStore();
-    ui.tab = "main";
-  } else {
-    foreign = link || { name: "Персонаж не привязан" };
-  }
 }
 
 let lastSel = "";
@@ -646,11 +672,9 @@ async function followSelection(selection) {
   lastSel = key;
   if (!selection || selection.length !== 1) return;
   const link = await linkOf(selection[0]).catch(() => null);
-  if (link && link.playerId === ctx.playerId && store.chars[link.charId] && store.active !== link.charId) {
-    store.active = link.charId;
-    saveStore();
-    publish();
-    if (ui.tab === "import") ui.tab = "main";
+  if (link && canSee(roster[link.charId]) && getActive() !== link.charId) {
+    setActive(link.charId);
+    if (ui.tab === "chars") ui.tab = "main";
     render();
   }
 }
@@ -664,28 +688,43 @@ if (inOBR) {
     applyTheme(await OBR.theme.getTheme());
     OBR.theme.onChange(applyTheme);
     OBR.player.onChange((p) => {
-      if (p.name !== ctx.playerName) { ctx.playerName = p.name; publish(); }
+      const roleChanged = p.role !== ctx.role;
+      ctx.playerName = p.name;
       ctx.role = p.role;
+      if (roleChanged) render();
+      if (!TOKEN_ID) followSelection(p.selection);
     });
-    readParty(await OBR.room.getMetadata());
-    OBR.room.onMetadataChange((m) => { readParty(m); if (ui.tab === "party" || foreign) render(); });
-    OBR.broadcast.onMessage(ROLL_CHANNEL, (event) => {
-      const { text, hidden } = event.data || {};
-      if (!text) return;
-      if (hidden && ctx.role !== "GM") return;
-      OBR.notification.show(hidden ? "🔒 " + text : text);
-      ui.log.unshift({ text, hidden, t: Date.now() });
+    ctx.players = await OBR.party.getPlayers();
+    OBR.party.onChange((pl) => { ctx.players = pl; if (ui.tab === "chars") render(); });
+
+    const meta = await OBR.room.getMetadata();
+    roster = rosterFrom(meta);
+    OBR.room.onMetadataChange((m) => { roster = rosterFrom(m); render(); });
+
+    // Уборка ключей формата 1.x
+    if (isGM()) {
+      const old = Object.keys(meta).filter((k) => k.startsWith(OLD_PARTY_PREFIX));
+      if (old.length) OBR.room.setMetadata(Object.fromEntries(old.map((k) => [k, undefined])));
+    }
+
+    OBR.broadcast.onMessage(ROLL_CHANNEL, ({ data }) => {
+      if (!data?.text || (data.hidden && !isGM())) return;
+      ui.log.unshift({ text: data.text, hidden: data.hidden });
       ui.log = ui.log.slice(0, 30);
       render();
     });
-    if (TOKEN_ID) await openFromToken(TOKEN_ID);
-    else {
-      OBR.player.onChange((p) => followSelection(p.selection));
+
+    if (TOKEN_ID) {
+      const link = await linkOf(TOKEN_ID);
+      if (link && canSee(roster[link.charId])) setActive(link.charId);
+      else foreign = { charId: link?.charId, name: link?.name };
+    } else {
       followSelection(await OBR.player.getSelection());
     }
-    publish();
+    if (!activeRec()) ui.tab = "chars";
     render();
   });
 } else {
+  if (!activeRec()) ui.tab = "chars";
   render();
 }
