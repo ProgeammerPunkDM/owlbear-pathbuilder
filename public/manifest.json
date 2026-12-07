@@ -2,7 +2,8 @@
   "name": "Pathfinder 2e — Pathbuilder",
   "version": "1.0.0",
   "manifest_version": 1,
-  "author": "",
+  "author": "ProgeammerPunkDM",
+  "homepage_url": "https://github.com/ProgeammerPunkDM/owlbear-pathbuilder",
   "description": "Импорт персонажей Pathfinder 2e из Pathbuilder: лист персонажа, броски навыков и атак, ОЗ и сводка группы для ГМ.",
   "action": {
     "title": "Pathfinder 2e",
