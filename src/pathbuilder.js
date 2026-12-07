@@ -1,0 +1,226 @@
+// Разбор JSON-экспорта Pathbuilder 2e и расчёт производных характеристик.
+
+export const ABILITIES = [
+  ["str", "СИЛ", "Сила"],
+  ["dex", "ЛОВ", "Ловкость"],
+  ["con", "ТЕЛ", "Телосложение"],
+  ["int", "ИНТ", "Интеллект"],
+  ["wis", "МДР", "Мудрость"],
+  ["cha", "ХАР", "Харизма"],
+];
+
+export const SKILLS = [
+  ["acrobatics", "Acrobatics", "Акробатика", "dex"],
+  ["arcana", "Arcana", "Аркана", "int"],
+  ["athletics", "Athletics", "Атлетика", "str"],
+  ["crafting", "Crafting", "Ремесло", "int"],
+  ["deception", "Deception", "Обман", "cha"],
+  ["diplomacy", "Diplomacy", "Дипломатия", "cha"],
+  ["intimidation", "Intimidation", "Запугивание", "cha"],
+  ["medicine", "Medicine", "Медицина", "wis"],
+  ["nature", "Nature", "Природа", "wis"],
+  ["occultism", "Occultism", "Оккультизм", "int"],
+  ["performance", "Performance", "Выступление", "cha"],
+  ["religion", "Religion", "Религия", "wis"],
+  ["society", "Society", "Общество", "int"],
+  ["stealth", "Stealth", "Скрытность", "dex"],
+  ["survival", "Survival", "Выживание", "wis"],
+  ["thievery", "Thievery", "Воровство", "dex"],
+];
+
+export const PROF_RANKS = { 0: "Н", 2: "О", 4: "Э", 6: "М", 8: "Л" };
+export const PROF_NAMES = { 0: "Нетренирован", 2: "Обучен", 4: "Эксперт", 6: "Мастер", 8: "Легенда" };
+
+const STRIKING = { striking: 1, greaterStriking: 2, majorStriking: 3 };
+
+const num = (v, d = 0) => (typeof v === "number" && isFinite(v) ? v : Number(v) || d);
+
+/** Ссылка "https://pathbuilder2e.com/json.php?id=123456" или просто "123456" -> "123456" */
+export function extractPathbuilderId(input) {
+  const s = String(input || "").trim();
+  const m = s.match(/id=(\d+)/) || s.match(/^(\d{3,})$/);
+  return m ? m[1] : null;
+}
+
+/** Принимает объект {success, build} или сам build. Возвращает build либо бросает ошибку. */
+export function parseBuild(raw) {
+  let data = raw;
+  if (typeof data === "string") data = JSON.parse(data);
+  if (data && data.build) {
+    if (data.success === false) throw new Error("Pathbuilder вернул success: false — проверьте ID экспорта.");
+    data = data.build;
+  }
+  if (!data || typeof data !== "object" || !data.name || !data.abilities) {
+    throw new Error("Это не похоже на JSON-экспорт Pathbuilder 2e.");
+  }
+  return data;
+}
+
+export const abilityMod = (score) => Math.floor((num(score, 10) - 10) / 2);
+
+export function computeCharacter(b) {
+  const level = num(b.level, 1);
+  const P = b.proficiencies || {};
+  const mods = b.mods || {};
+  const attr = b.attributes || {};
+
+  const abil = {};
+  for (const [k] of ABILITIES) abil[k] = abilityMod(b.abilities?.[k]);
+
+  const profBonus = (rank) => (num(rank) > 0 ? num(rank) + level : 0);
+  // В Pathbuilder "mods" выглядят как { "Athletics": { "Item Bonus": 1 } }
+  const bonus = (...names) => {
+    let total = 0;
+    for (const n of names) {
+      const m = mods[n];
+      if (m && typeof m === "object") for (const v of Object.values(m)) total += num(v);
+    }
+    return total;
+  };
+  const stat = (rank, abilityKey, ...modNames) => ({
+    rank: num(rank),
+    value: abil[abilityKey] + profBonus(rank) + bonus(...modNames),
+  });
+
+  const hpMax =
+    num(attr.ancestryhp) +
+    num(attr.bonushp) +
+    (num(attr.classhp) + num(attr.bonushpPerLevel) + abil.con) * level;
+
+  const perception = stat(P.perception, "wis", "Perception");
+  const saves = {
+    fortitude: { label: "Стойкость", ...stat(P.fortitude, "con", "Fortitude", "Saving Throws", "All Saves") },
+    reflex: { label: "Реакция", ...stat(P.reflex, "dex", "Reflex", "Saving Throws", "All Saves") },
+    will: { label: "Воля", ...stat(P.will, "wis", "Will", "Saving Throws", "All Saves") },
+  };
+
+  const skills = SKILLS.map(([key, en, ru, ab]) => ({
+    key, en, label: ru, ability: ab, ...stat(P[key], ab, en),
+  }));
+  for (const lore of b.lores || []) {
+    const [name, rank] = Array.isArray(lore) ? lore : [lore?.name, lore?.prof];
+    if (!name) continue;
+    skills.push({
+      key: "lore:" + name, en: name + " Lore", label: "Знание: " + name, ability: "int", lore: true,
+      ...stat(rank, "int", name + " Lore", "Lore"),
+    });
+  }
+
+  const key = b.keyability || "str";
+  const classDC = 10 + (abil[key] ?? 0) + profBonus(P.classDC);
+
+  let ac = num(b.acTotal?.acTotal, 0);
+  if (!ac) ac = 10 + abil.dex + profBonus(P.unarmored);
+
+  const weapons = (b.weapons || []).map((w) => {
+    const dice = 1 + (STRIKING[w.str] || 0) + (w.increasedDice ? 1 : 0);
+    const attack =
+      typeof w.attack === "number"
+        ? w.attack
+        : abil.str + profBonus(P[w.prof]) + num(w.pot);
+    const dmgBonus = num(w.damageBonus);
+    const die = w.die || "d4";
+    let damage = `${dice}${die}`;
+    if (dmgBonus) damage += (dmgBonus > 0 ? "+" : "") + dmgBonus;
+    const extra = (w.extraDamage || []).filter(Boolean).map(String);
+    return {
+      name: w.display || w.name,
+      baseName: w.name,
+      attack,
+      damage,
+      damageType: w.damageType || "",
+      extra,
+      runes: [w.pot ? `+${w.pot}` : "", w.str || "", ...(w.runes || [])].filter(Boolean),
+      qty: num(w.qty, 1),
+    };
+  });
+
+  const casters = (b.spellCasters || []).map((c) => {
+    const ab = c.ability || "cha";
+    const prof = profBonus(c.proficiency);
+    const ranks = [];
+    for (const s of c.spells || []) {
+      const rank = num(s.spellLevel);
+      ranks[rank] = ranks[rank] || { rank, spells: [], slots: num(c.perDay?.[rank]) };
+      ranks[rank].spells.push(...(s.list || []));
+    }
+    // Подготовленные заклинания (если есть) показываем вместо полного списка
+    for (const s of c.prepared || []) {
+      const rank = num(s.spellLevel);
+      if (!s.list?.length) continue;
+      ranks[rank] = ranks[rank] || { rank, spells: [], slots: num(c.perDay?.[rank]) };
+      ranks[rank].prepared = s.list;
+    }
+    (c.perDay || []).forEach((n, rank) => {
+      if (num(n) > 0 && !ranks[rank]) ranks[rank] = { rank, spells: [], slots: num(n) };
+    });
+    return {
+      name: c.name,
+      tradition: c.magicTradition,
+      type: c.spellcastingType,
+      innate: !!c.innate,
+      attack: abil[ab] + prof,
+      dc: 10 + abil[ab] + prof,
+      focusPoints: num(c.focusPoints),
+      ranks: ranks.filter(Boolean),
+    };
+  });
+
+  const focus = [];
+  for (const [tradition, byAbility] of Object.entries(b.focus || {})) {
+    for (const [ab, f] of Object.entries(byAbility || {})) {
+      const prof = profBonus(f.proficiency);
+      const mod = num(f.abilityBonus, abil[ab] ?? 0);
+      focus.push({
+        tradition,
+        attack: mod + prof + num(f.itemBonus),
+        dc: 10 + mod + prof + num(f.itemBonus),
+        cantrips: f.focusCantrips || [],
+        spells: f.focusSpells || [],
+      });
+    }
+  }
+
+  const feats = (b.feats || []).map((f) => {
+    const [name, extra, type, lvl] = Array.isArray(f) ? f : [f?.name, f?.extra, f?.type, f?.level];
+    return { name, extra: extra || "", type: type || "", level: lvl ?? "" };
+  });
+
+  const equipment = (b.equipment || []).map((e) => {
+    const [name, qty, , invested] = Array.isArray(e) ? e : [e?.name, e?.qty, null, e?.invested];
+    return { name, qty: num(qty, 1), invested: invested === "Invested" || invested === true };
+  });
+
+  return {
+    name: b.name,
+    level,
+    className: [b.class, b.dualClass].filter(Boolean).join(" / "),
+    ancestry: b.ancestry || "",
+    heritage: b.heritage || "",
+    background: b.background || "",
+    deity: b.deity || "",
+    size: b.sizeName || "",
+    languages: b.languages || [],
+    keyAbility: key,
+    abil,
+    scores: b.abilities,
+    hpMax,
+    ac,
+    shield: num(b.acTotal?.shieldBonus),
+    speed: num(attr.speed) + num(attr.speedBonus),
+    perception,
+    saves,
+    skills,
+    classDC,
+    weapons,
+    armor: (b.armor || []).map((a) => ({ name: a.display || a.name, worn: !!a.worn })),
+    casters,
+    focus,
+    focusPoints: num(b.focusPoints),
+    feats,
+    specials: b.specials || [],
+    equipment,
+    money: b.money || {},
+    resistances: b.resistances || [],
+  };
+}
