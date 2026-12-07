@@ -3,10 +3,10 @@ import "./style.css";
 import { ABILITIES, PROF_RANKS, PROF_NAMES, parseBuild, computeCharacter, extractPathbuilderId } from "./pathbuilder.js";
 import { rollDie, rollFormula, leadingFormula, fmtMod } from "./dice.js";
 
-const NS = "ru.pf2e.pathbuilder";
-const ROLL_CHANNEL = `${NS}/roll`;
-const PARTY_PREFIX = `${NS}/party/`;
-const STORE_KEY = `${NS}/store.v1`;
+import { LINK_KEY, ROLL_CHANNEL, PARTY_PREFIX, STORE_KEY, loadStore } from "./shared.js";
+
+// ?token=<id> — окно открыто из контекстного меню токена
+const TOKEN_ID = new URLSearchParams(location.search).get("token");
 
 const app = document.getElementById("app");
 const inOBR = OBR.isAvailable;
@@ -16,14 +16,8 @@ const ctx = { playerId: "local", playerName: "Игрок", role: "PLAYER" };
 let store = loadStore();
 let ui = { tab: store.active ? "main" : "import", hidden: false, skillFilter: "", log: [], status: "", busy: false };
 let party = {};
+let foreign = null; // привязка чужого (или не найденного здесь) персонажа для окна токена
 
-function loadStore() {
-  try {
-    const s = JSON.parse(localStorage.getItem(STORE_KEY));
-    if (s && s.chars) return s;
-  } catch {}
-  return { chars: {}, active: null };
-}
 function saveStore() {
   localStorage.setItem(STORE_KEY, JSON.stringify(store));
 }
@@ -199,6 +193,7 @@ const TABS = [
 ];
 
 function render() {
+  if (foreign) return renderForeign();
   const c = activeChar();
   const e = activeEntry();
   const scroll = document.querySelector(".content")?.scrollTop || 0;
@@ -417,24 +412,39 @@ function renderGear(c) {
   return `<div class="card">${money}</div><div class="card">${items || `<span class="muted">Пусто</span>`}</div>`;
 }
 
+function partyCard(pid, p) {
+  const pct = Math.max(0, Math.min(100, (p.hp / p.hpMax) * 100));
+  return `<div class="card party">
+    <div class="title-row"><div><b>${esc(p.name)}</b> <span class="muted small">${esc(p.ancestry)} ${esc(p.className)} ${p.level} · ${esc(p.player)}</span></div>
+    ${ctx.role === "GM" && pid !== ctx.playerId ? `<button class="mini" data-remove="${esc(pid)}" title="Убрать из списка">×</button>` : ""}</div>
+    <div class="hpbar small"><div class="fill" style="width:${pct}%"></div><span>ОЗ ${p.hp}/${p.hpMax}${p.temp ? ` +${p.temp}` : ""}</span></div>
+    <div class="pills">
+      <span class="pill">КБ ${p.ac}</span><span class="pill">Восп ${fmtMod(p.perception)}</span>
+      <span class="pill">Стк ${fmtMod(p.fort)}</span><span class="pill">Реа ${fmtMod(p.ref)}</span><span class="pill">Вол ${fmtMod(p.will)}</span>
+      <span class="pill">КС ${p.classDC}</span><span class="pill">${p.speed} фт</span><span class="pill">Героя: ${p.hero}</span>
+    </div></div>`;
+}
+
+function renderForeign() {
+  const p = party[foreign.playerId];
+  const mine = foreign.playerId === ctx.playerId;
+  let body;
+  if (p && (p.name === foreign.name || !foreign.name)) body = partyCard(foreign.playerId, p);
+  else if (p) body = `<p class="muted">Сейчас у игрока ${esc(foreign.playerName || "")} активен другой персонаж:</p>` + partyCard(foreign.playerId, p);
+  else body = `<p class="muted">Нет данных: игрок ${esc(foreign.playerName || "")} не в сети или не открывал расширение.</p>`;
+  if (mine) body += `<p class="muted small">Полный лист «${esc(foreign.name)}» хранится в другом браузере. Импортируйте персонажа здесь, чтобы видеть его целиком.</p>`;
+  app.innerHTML = `<div class="header"><div class="title">${esc(foreign.name || "Персонаж")}</div>
+    <div class="sub">Привязан к токену · ${esc(foreign.playerName || "")}</div></div>
+    <div class="content">${body}</div>`;
+}
+
 function renderParty() {
   const list = Object.entries(party);
   if (!inOBR) return `<p class="muted">Группа видна только внутри Owlbear Rodeo.</p>`;
   if (!list.length) return `<p class="muted">Пока никто не загрузил персонажа.</p>`;
   return list
     .sort((a, b) => a[1].name.localeCompare(b[1].name))
-    .map(([pid, p]) => {
-      const pct = Math.max(0, Math.min(100, (p.hp / p.hpMax) * 100));
-      return `<div class="card party">
-        <div class="title-row"><div><b>${esc(p.name)}</b> <span class="muted small">${esc(p.ancestry)} ${esc(p.className)} ${p.level} · ${esc(p.player)}</span></div>
-        ${ctx.role === "GM" && pid !== ctx.playerId ? `<button class="mini" data-remove="${esc(pid)}" title="Убрать из списка">×</button>` : ""}</div>
-        <div class="hpbar small"><div class="fill" style="width:${pct}%"></div><span>ОЗ ${p.hp}/${p.hpMax}${p.temp ? ` +${p.temp}` : ""}</span></div>
-        <div class="pills">
-          <span class="pill">КБ ${p.ac}</span><span class="pill">Восп ${fmtMod(p.perception)}</span>
-          <span class="pill">Стк ${fmtMod(p.fort)}</span><span class="pill">Рea ${fmtMod(p.ref)}</span><span class="pill">Вол ${fmtMod(p.will)}</span>
-          <span class="pill">КС ${p.classDC}</span><span class="pill">${p.speed} фт</span><span class="pill">Героя: ${p.hero}</span>
-        </div></div>`;
-    })
+    .map(([pid, p]) => partyCard(pid, p))
     .join("");
 }
 
@@ -471,6 +481,8 @@ function renderImport() {
       <button data-action="import-text">Импортировать текст</button>
       ${ui.status ? `<div class="status">${esc(ui.status)}</div>` : ""}
     </div>
+    <p class="muted small">Привязка к токену: правый клик по своему токену → «Привязать персонажа PF2».
+      Потом там же «Лист персонажа PF2» откроет лист прямо у токена.</p>
     <p class="muted small">Персонажи хранятся в этом браузере. Краткая сводка (ОЗ, КБ, спасброски) публикуется для группы в комнате.</p>`;
 }
 
@@ -610,6 +622,39 @@ function applyTheme(theme) {
   document.documentElement.dataset.mode = theme.mode.toLowerCase();
 }
 
+// ---------- привязка к токенам ----------
+async function linkOf(itemId) {
+  const [item] = await OBR.scene.items.getItems([itemId]);
+  return item?.metadata?.[LINK_KEY] || null;
+}
+
+async function openFromToken(itemId) {
+  const link = await linkOf(itemId);
+  if (link && link.playerId === ctx.playerId && store.chars[link.charId]) {
+    store.active = link.charId;
+    saveStore();
+    ui.tab = "main";
+  } else {
+    foreign = link || { name: "Персонаж не привязан" };
+  }
+}
+
+let lastSel = "";
+async function followSelection(selection) {
+  const key = (selection || []).join(",");
+  if (key === lastSel) return;
+  lastSel = key;
+  if (!selection || selection.length !== 1) return;
+  const link = await linkOf(selection[0]).catch(() => null);
+  if (link && link.playerId === ctx.playerId && store.chars[link.charId] && store.active !== link.charId) {
+    store.active = link.charId;
+    saveStore();
+    publish();
+    if (ui.tab === "import") ui.tab = "main";
+    render();
+  }
+}
+
 // ---------- запуск ----------
 if (inOBR) {
   OBR.onReady(async () => {
@@ -623,7 +668,7 @@ if (inOBR) {
       ctx.role = p.role;
     });
     readParty(await OBR.room.getMetadata());
-    OBR.room.onMetadataChange((m) => { readParty(m); if (ui.tab === "party") render(); });
+    OBR.room.onMetadataChange((m) => { readParty(m); if (ui.tab === "party" || foreign) render(); });
     OBR.broadcast.onMessage(ROLL_CHANNEL, (event) => {
       const { text, hidden } = event.data || {};
       if (!text) return;
@@ -633,6 +678,11 @@ if (inOBR) {
       ui.log = ui.log.slice(0, 30);
       render();
     });
+    if (TOKEN_ID) await openFromToken(TOKEN_ID);
+    else {
+      OBR.player.onChange((p) => followSelection(p.selection));
+      followSelection(await OBR.player.getSelection());
+    }
     publish();
     render();
   });
