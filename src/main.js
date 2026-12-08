@@ -73,8 +73,30 @@ function readMeta(meta) {
   configure(settings.cloud);
 }
 const localMeta = {}; // вне Owlbear — имитация метаданных комнаты
+// Свои недавние записи: пока сервер не подтвердил их, устаревшие события
+// onMetadataChange не должны откатывать локальное состояние (иначе ход «прыгает» назад).
+const pending = new Map(); // key -> { v: JSON, t }
+function withPending(meta) {
+  const now = Date.now();
+  let out = meta;
+  for (const [k, p] of pending) {
+    const cur = JSON.stringify(meta?.[k] ?? null);
+    if (cur === p.v || now - p.t > 4000) { pending.delete(k); continue; }
+    if (out === meta) out = { ...meta };
+    out[k] = p.v === "null" ? undefined : JSON.parse(p.v);
+  }
+  return out;
+}
+let batch = null; // во время пакетной записи saveRec копит изменения сюда
 async function setMeta(update) {
-  if (inOBR) return OBR.room.setMetadata(update);
+  const t = Date.now();
+  for (const [k, v] of Object.entries(update)) pending.set(k, { v: JSON.stringify(v ?? null), t });
+  if (inOBR) {
+    // после окна защиты перечитать, чтобы не пропустить чужие изменения тех же ключей
+    clearTimeout(setMeta.recheck);
+    setMeta.recheck = setTimeout(() => OBR.room.getMetadata().then((m) => { readMeta(withPending(m)); renderSoon(); }), 4200);
+    return OBR.room.setMetadata(update);
+  }
   Object.assign(localMeta, update);
   readMeta(localMeta);
 }
@@ -106,6 +128,7 @@ async function saveRec(rec) {
   roster[rec.id] = rec;
   render();
   syncRecCloud(rec);
+  if (batch) { batch[CHAR_PREFIX + rec.id] = rec; return; }
   try {
     await setMeta({ [CHAR_PREFIX + rec.id]: rec });
   } catch (err) {
@@ -1020,13 +1043,24 @@ function nextTurn() {
   if (!order.length) return notify("Сначала бросьте или впишите инициативу", "WARNING");
   let round = combat.round || 0;
   const idx = order.findIndex((x) => x.key === combat.turn);
-  if (round && idx >= 0 && order[idx].pc) endTurn(order[idx].rec.id);
   let ni;
   if (!round) { round = 1; ni = 0; }
   else { ni = idx + 1; if (ni >= order.length) { ni = 0; round++; } }
   const cur = order[ni];
-  if (cur.pc) startTurn(cur.rec.id);
-  setCombat({ ...combat, round, turn: cur.key });
+  // Всё одной записью: конец хода, начало хода и смена хода
+  let update;
+  batch = {};
+  try {
+    if (combat.round && idx >= 0 && order[idx].pc) endTurn(order[idx].rec.id);
+    if (cur.pc) startTurn(cur.rec.id);
+  } finally {
+    update = batch;
+    batch = null;
+  }
+  combat = { ...combat, round, turn: cur.key };
+  update[COMBAT_KEY] = combat;
+  render();
+  setMeta(update).catch((e) => notify("Не удалось сохранить бой: " + e.message, "ERROR"));
 }
 
 function renderActions(rec, banner) {
@@ -1940,7 +1974,7 @@ if (inOBR) {
 
     const meta = await OBR.room.getMetadata();
     readMeta(meta);
-    OBR.room.onMetadataChange((m) => { readMeta(m); renderSoon(); });
+    OBR.room.onMetadataChange((m) => { readMeta(withPending(m)); renderSoon(); });
 
     // Уборка ключей формата 1.x
     if (isGM()) {
