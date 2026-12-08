@@ -1074,6 +1074,8 @@ function openRef(item, push) {
   render();
 }
 
+const SHAPE_RU = { burst: "взрыв", cone: "конус", line: "линия", emanation: "эманация", cube: "куб", square: "квадрат", cylinder: "цилиндр", rect: "прямоугольник" };
+
 function renderRich(d, ctx) {
   return String(d || "").split(/(\{\{[DCTR]:[^}]*\}\})/).map((part) => {
     const m = /^\{\{([DCTR]):([^}]*)\}\}$/.exec(part);
@@ -1095,8 +1097,12 @@ function renderRich(d, ctx) {
         : what === "flat" ? "чистая проверка" : what === "perception" ? "проверка Восприятия" : `проверка: ${skillLabel(what)}`;
       return `<b>${esc(name)}${dcv ? ` (КС ${esc(dcv)})` : ""}</b>`;
     }
-    if (kind === "T") { const [shape, dist] = body.split(":"); return `<b>${esc(dist)}-foot ${esc(shape)}</b>`; }
-    return refBtn(body, { push: true });
+    if (kind === "T") {
+      const [shape, dist] = body.split(":");
+      return ctx.ru ? `<b>${esc(SHAPE_RU[shape] || shape)} ${esc(dist)} фт.</b>` : `<b>${esc(dist)}-foot ${esc(shape)}</b>`;
+    }
+    const [rn, rl] = body.split("|");
+    return refBtn(rn, { push: true, label: rl || rn });
   }).join("");
 }
 
@@ -1137,7 +1143,8 @@ function renderRefEntry(e, top, c) {
     ${traits ? `<div class="traits">${traits}</div>` : ""}
     ${rows.length ? `<div class="ref-rows">${rows.join("")}</div>` : ""}
     ${atk || dmg ? `<div class="wrow">${atk}${dmg}</div>` : ""}
-    <div class="ref-text">${renderRich(e.d, ctx)}</div>`;
+    <div class="ref-text">${renderRich(e.d, ctx)}</div>
+    ${e.ru ? `<div class="ref-ru"><div class="ref-ru-h">Перевод${e.rn ? ` · ${esc(e.rn)}` : ""}</div><div class="ref-text">${renderRich(e.ru, { ...ctx, ru: true })}</div></div>` : ""}`;
 }
 
 function renderRefSheet() {

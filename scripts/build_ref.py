@@ -63,6 +63,8 @@ def inline(desc):
 
 def clean(html):
     s = inline(html or "")
+    s = re.sub(r"\[\[/[^\]]*\]\]\{([^}]*)\}", r"\1", s)
+    s = re.sub(r"\[\[/(?:r|gmr|act)\s+\{?([^\]#}]*)\}?[^\]]*\]\]", r"\1", s)
     s = re.sub(r"<(li)[^>]*>", "• ", s)
     s = re.sub(r"</p>\s*<p[^>]*>|<br\s*/?>|<hr\s*/?>|</li>|</h\d>|</tr>", "\n", s)
     s = re.sub(r"<h\d[^>]*>", "\n", s)
@@ -81,6 +83,11 @@ def shard(name):
     n = norm(name)
     return (n[:3] or "_").ljust(3, "_")
 
+RU = {}
+for f in sorted(glob.glob(os.path.join(os.path.dirname(__file__), "ru", "*.json"))):
+    RU.update(json.load(open(f)))
+PC = ("Pathfinder Player Core", "Pathfinder Player Core 2")
+todo = []
 entries = collections.defaultdict(list)
 count = 0
 for pack, kind in PACKS.items():
@@ -129,6 +136,11 @@ for pack, kind in PACKS.items():
             if bk is not None: e["bk"] = "L" if bk == 0.1 else bk
             us = (s.get("usage") or {}).get("value")
             if us: e["us"] = us
+        key = kind + "/" + norm(d["name"])
+        if key in RU:
+            e["rn"] = RU[key].get("n"); e["ru"] = RU[key].get("d")
+        elif (s.get("publication") or {}).get("title") in PC and e["d"]:
+            todo.append({"key": key, "pack": pack, "n": d["name"], "l": e.get("l"), "d": e["d"]})
         entries[shard(d["name"])].append(e)
         count += 1
 
@@ -142,4 +154,6 @@ for key, list_ in entries.items():
     total += len(txt)
     open(os.path.join(OUT, key + ".json"), "w").write(txt)
 json.dump({"v": 1, "count": count}, open(os.path.join(OUT, "index.json"), "w"))
+json.dump(todo, open(os.path.join(os.path.dirname(__file__), "ru_todo.json"), "w"), ensure_ascii=False, indent=0)
+print(f"перевод: {len(RU)} готово, {len(todo)} осталось")
 print(f"{count} записей, {len(entries)} файлов, {total / 1e6:.1f} МБ")
