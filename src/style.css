@@ -192,3 +192,10 @@ input.qty { width: 64px; flex: 0 0 auto; }
 .feat.inv { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .feat.inv .sp { flex: 1; }
 .feat.inv.dim { opacity: .55; }
+
+/* ---- признаки оружия ---- */
+.traits { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin: 4px 0; }
+.trait { font-size: 11px; padding: 1px 6px; border-radius: 6px; background: rgba(255, 255, 255, .08);
+  border: 1px solid rgba(255, 255, 255, .12); cursor: help; text-transform: lowercase; }
+.wopts { margin: 4px 0; }
+.wrow button.last { outline: 2px solid var(--primary); }

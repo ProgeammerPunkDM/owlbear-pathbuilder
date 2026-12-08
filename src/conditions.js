@@ -167,12 +167,12 @@ export function applyConditions(c, conds) {
     const attack = adj(w.attack, "attack", w.ability, ...labels);
     const dp = penalties(conds, { kind: "damage", ability: w.ability });
     let damage = w.damage;
+    const b = (w.dmgBonus || 0) + dp.total;
     if (dp.total) {
-      const b = (w.dmgBonus || 0) + dp.total;
       damage = w.dice + (b ? (b > 0 ? "+" : "") + b : "");
       notes[`урон ${w.name}`] = describe(dp.parts);
     }
-    return { ...w, attack, damage };
+    return { ...w, attack, damage, dmgBonus: b };
   });
   out.casters = c.casters.map((cs) => ({
     ...cs,

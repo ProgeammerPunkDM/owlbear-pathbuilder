@@ -137,6 +137,8 @@ export function computeCharacter(b) {
       ability,
       dmgBonus,
       dice: `${dice}${die}`,
+      pot: num(w.pot),
+      strTier: STRIKING[w.str] || 0,
       qty: num(w.qty, 1),
     };
   });

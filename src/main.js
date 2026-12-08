@@ -9,6 +9,7 @@ import {
   configure, cloudOn, campaign, testCloud, saveRecCloud, saveBuildCloud, addVersionCloud, addEventCloud,
   listEventsCloud, listSessionEventsCloud, listCharsCloud, getBuildCloud, exportCloud, adminStatus, adminVerify, adminSetPassword, deleteCharCloud, clearHistoryCloud,
 } from "./cloud.js";
+import { TRAITS, defaultTraits, parseTraits, traitMap, traitLabel } from "./traits.js";
 import { rollDie, rollFormula, leadingFormula, fmtMod } from "./dice.js";
 import {
   NS, LINK_KEY, ROLL_CHANNEL, CHAR_PREFIX, OLD_PARTY_PREFIX, OLD_STORE_KEY,
@@ -188,8 +189,8 @@ async function sendRoll(text, variant, data) {
   if (inOBR) await OBR.broadcast.sendMessage(ROLL_CHANNEL, { text, hidden: ui.hidden, variant }, { destination: "REMOTE" });
 }
 
-function rollCheck(label, mod) {
-  const note = activeChar()?.notes?.[label];
+function rollCheck(label, mod, extra) {
+  const note = [activeChar()?.notes?.[label], extra].filter(Boolean).join(", ");
   const c = activeChar();
   const d = rollDie(20);
   let tag = "", variant = "DEFAULT";
@@ -202,7 +203,7 @@ function rollCheck(label, mod) {
   return d + mod;
 }
 
-function rollDamage(label, formula, extras = [], crit = false) {
+function rollDamage(label, formula, extras = [], crit = false, opts = {}) {
   const c = activeChar();
   const main = rollFormula(formula);
   if (!main) return notify(`Не понял формулу: ${formula}`, "ERROR");
@@ -223,10 +224,20 @@ function rollDamage(label, formula, extras = [], crit = false) {
     else bits.push(ex);
   }
   if (crit) total *= 2;
+  // Не удваиваются при крите: смертоносное, фатальное
+  const postBits = [];
+  for (const p of opts.post || []) {
+    const r = rollFormula(p.f);
+    if (!r) continue;
+    total += r.total; countDice(r);
+    postBits.push(`${r.total} ${p.label} (${r.text})`);
+  }
   const rec = activeRec();
   if (rec && diceExp) addStats(rec.id, (s) => { s.ds += diceSum; s.de += diceExp; });
   const dnote = c?.notes?.[`урон ${label}`];
-  sendRoll(`${c?.name ?? ctx.playerName}: урон ${label}${crit ? " (КРИТ ×2)" : ""} — ${total}  [${bits.join(" + ")}]${dnote ? ` (с учётом: ${dnote})` : ""}`,
+  const typeRu = opts.type ? " " + dtypeRu(opts.type) : "";
+  const extraNote = [dnote, ...(opts.notes || [])].filter(Boolean).join(", ");
+  sendRoll(`${c?.name ?? ctx.playerName}: урон ${label}${crit ? " (КРИТ ×2)" : ""} — ${total}${typeRu}  [${bits.join(" + ")}]${crit ? " ×2" : ""}${postBits.length ? " + " + postBits.join(" + ") : ""}${extraNote ? ` (с учётом: ${extraNote})` : ""}`,
     crit ? "WARNING" : "DEFAULT", { label: "урон " + label, total, crit, diceSum, diceExp });
 }
 
@@ -512,7 +523,7 @@ function render() {
   else if (ui.tab === "combat") body = renderCombat();
   else if (!c) body = renderWaiting(rec);
   else if (ui.tab === "skills") body = renderSkills(c);
-  else if (ui.tab === "attacks") body = renderAttacks(c);
+  else if (ui.tab === "attacks") body = renderAttacks(c, rec);
   else if (ui.tab === "spells") body = renderSpells(c, rec.st);
   else if (ui.tab === "feats") body = renderFeats(c, rec);
   else if (ui.tab === "history") body = renderHistory(rec);
@@ -766,29 +777,112 @@ function renderSkills(c) {
   return `<input class="filter" id="skillFilter" placeholder="Поиск навыка…" value="${esc(ui.skillFilter)}"/>${rows}`;
 }
 
-function renderAttacks(c) {
+// ---------- оружие и признаки ----------
+const weaponTraits = (rec, w) => rec?.st?.wt?.[w.baseName] ?? defaultTraits(w.baseName);
+const wkey = (rec, i) => `${rec.id}:${i}`;
+const DTYPE = { S: "рубящий", P: "колющий", B: "дробящий" };
+const dtypeRu = (t) => DTYPE[String(t).toUpperCase()] || t;
+
+/** Ситуативные модификаторы атаки от признаков и переключателей */
+function weaponSituational(T, o) {
+  let mod = 0;
+  const notes = [];
+  if (T.sweep && o.sweep) { mod += 1; notes.push("+1 размашистое"); }
+  if (T.backswing && o.backswing) { mod += 1; notes.push("+1 замах"); }
+  if (T.volley && o.volley) { mod -= 2; notes.push("−2 залповое"); }
+  return { mod, notes };
+}
+
+function renderAttacks(c, rec) {
   if (!c.weapons.length) return `<p class="muted">Оружия в экспорте нет.</p>`;
+  const can = canEditConds(rec);
   return c.weapons
     .map((w, i) => {
-      const map = [0, -5, -10];
+      const key = wkey(rec, i);
+      const tstr = weaponTraits(rec, w);
+      const list = parseTraits(tstr);
+      const T = traitMap(list);
+      const o = ui.wopt?.[key] || {};
+      const map = T.agile ? [0, -4, -8] : [0, -5, -10];
+      const sit = weaponSituational(T, o);
+      const [n, sides] = w.dice.split("d");
+      const die = o.twoHand && T["two-hand"] ? T["two-hand"] : "d" + sides;
+      const bonus = w.dmgBonus || 0;
+      const dmgText = `${n}${die}${bonus ? (bonus > 0 ? "+" : "") + bonus : ""}`;
+      const type = (T.versatile && o.vt) || w.damageType;
+      const chips = list.map((t) => `<span class="trait" title="${esc(TRAITS[t.k]?.desc || "Нет описания")}">${esc(traitLabel(t))}</span>`).join("")
+        || `<span class="muted small">признаки не указаны</span>`;
+      const tog = (opt, label, title) =>
+        `<button class="chip ${o[opt] ? "on" : ""}" data-wopt="${esc(key)}|${opt}" title="${esc(title)}">${esc(label)}</button>`;
+      const toggles = [];
+      if (T["two-hand"]) toggles.push(tog("twoHand", `Двумя руками (${T["two-hand"]})`, TRAITS["two-hand"].desc));
+      if (T.versatile && T.versatile !== true) {
+        for (const t of [w.damageType, T.versatile.toUpperCase()]) {
+          toggles.push(`<button class="chip ${type === t ? "on" : ""}" data-wvt="${esc(key)}|${esc(t === w.damageType ? "" : t)}" title="Тип урона">${esc(dtypeRu(t))}</button>`);
+        }
+      }
+      if (T.backstabber) toggles.push(tog("offGuard", `Цель врасплох (+${w.pot >= 3 ? 2 : 1} точн.)`, TRAITS.backstabber.desc));
+      if (T.sweep) toggles.push(tog("sweep", "Другая цель (+1)", TRAITS.sweep.desc));
+      if (T.backswing) toggles.push(tog("backswing", "После промаха (+1)", TRAITS.backswing.desc));
+      if (T.volley) toggles.push(tog("volley", `Ближе ${T.volley} фт (−2)`, TRAITS.volley.desc));
+      if (T.twin) toggles.push(tog("twin", "Уже бил парным (+1/кость)", TRAITS.twin.desc));
+      const last = ui.lastAtk?.[key] || 0;
+      const hints = [];
+      if (T.forceful) hints.push(`Мощное: к урону +${n * Math.min(last, 2)} (по последней атаке — ${last + 1}-я)`);
+      if (T.deadly && T.deadly !== true) hints.push(`Крит: +${Math.max(1, w.strTier)}${T.deadly} (смертоносное)`);
+      if (T.fatal && T.fatal !== true) hints.push(`Крит: кости ${T.fatal} и ещё 1${T.fatal} (фатальное)`);
+      const edit = ui.wtEdit === key
+        ? `<div class="custom"><input id="wt-${i}" value="${esc(tstr)}" placeholder="agile, deadly d8, versatile P"/>
+            <button data-action="wt-save" data-w="${i}">Сохранить</button>
+            <button class="mini" data-action="wt-reset" data-w="${i}" title="Вернуть признаки из таблицы">↺</button></div>
+           <div class="muted small">Через запятую, по-английски или по-русски: agile, finesse, deadly d8, fatal d10, forceful, sweep, backswing,
+             backstabber, two-hand d10, versatile P, volley 30, twin, thrown 20, reach…</div>`
+        : "";
       return `<div class="card weapon">
         <div class="wname"><a href="${aon(w.baseName)}" target="_blank" rel="noopener">${esc(w.name)}</a>
           ${w.runes.length ? `<span class="muted"> · ${esc(w.runes.join(", "))}</span>` : ""}</div>
+        <div class="traits">${chips}${can ? `<button class="mini" data-wt-edit="${esc(key)}" title="Изменить признаки">✎</button>` : ""}</div>
+        ${edit}
+        ${toggles.length ? `<div class="chips wopts">${toggles.join("")}</div>` : ""}
         <div class="wrow">
-          ${map
-            .map(
-              (p, k) =>
-                `<button data-roll="${esc(w.name)}: атака${k ? ` (${k + 1}-я)` : ""}" data-mod="${w.attack + p}">${fmtMod(w.attack + p)}</button>`
-            )
-            .join("")}
-          <button class="dmg" data-dmg="${i}">${esc(w.damage)} ${esc(w.damageType)}</button>
+          ${map.map((p, k) => `<button data-roll="${esc(w.name)}: атака${k ? ` (${k + 1}-я)` : ""}" data-mod="${w.attack + p + sit.mod}"
+              data-atk="${esc(key)}|${k}" ${sit.notes.length ? `data-xnote="${esc(sit.notes.join(", "))}"` : ""}
+              class="${k === last && T.forceful ? "last" : ""}">${fmtMod(w.attack + p + sit.mod)}</button>`).join("")}
+          <button class="dmg" data-dmg="${i}" title="${esc(dtypeRu(type))}">${esc(dmgText)} ${esc(({ S: "Р", P: "К", B: "Д" })[String(type).toUpperCase()] || type)}</button>
           <button class="dmg crit" data-dmg="${i}" data-crit="1" title="Критическое попадание">×2</button>
         </div>
         ${w.extra.length ? `<div class="muted small">+ ${esc(w.extra.join(", "))}</div>` : ""}
-        <div class="muted small">Для оружия с признаком «ловкое» штраф −4/−8 вместо −5/−10.</div>
+        ${hints.length ? `<div class="muted small">${esc(hints.join(" · "))}</div>` : ""}
       </div>`;
     })
     .join("");
+}
+
+function rollWeaponDamage(i, crit) {
+  const rec = activeRec();
+  const c = activeChar();
+  const w = c?.weapons[i];
+  if (!w) return;
+  const key = wkey(rec, i);
+  const T = traitMap(parseTraits(weaponTraits(rec, w)));
+  const o = ui.wopt?.[key] || {};
+  const [ns, sides] = w.dice.split("d");
+  const n = Number(ns);
+  let die = "d" + sides;
+  if (o.twoHand && T["two-hand"]) die = T["two-hand"];
+  if (crit && T.fatal && T.fatal !== true) die = T.fatal;
+  let bonus = w.dmgBonus || 0;
+  const notes = [];
+  const last = ui.lastAtk?.[key] || 0;
+  if (T.forceful && last) { const f = n * Math.min(last, 2); bonus += f; notes.push(`мощное +${f}`); }
+  if (T.twin && o.twin) { bonus += n; notes.push(`парное +${n}`); }
+  if (T.backstabber && o.offGuard) { const p = w.pot >= 3 ? 2 : 1; bonus += p; notes.push(`удар в спину +${p}`); }
+  if (o.twoHand && T["two-hand"]) notes.push(`двумя руками ${die}`);
+  const formula = `${n}${die}${bonus ? (bonus > 0 ? "+" : "") + bonus : ""}`;
+  const post = [];
+  if (crit && T.deadly && T.deadly !== true) post.push({ f: `${Math.max(1, w.strTier)}${T.deadly}`, label: "смертоносное" });
+  if (crit && T.fatal && T.fatal !== true) post.push({ f: `1${T.fatal}`, label: "фатальное" });
+  rollDamage(w.name, formula, w.extra, crit, { post, type: (T.versatile && o.vt) || w.damageType, notes });
 }
 
 function renderSpells(c, e) {
@@ -1723,7 +1817,8 @@ app.addEventListener("click", (ev) => {
   if (d.condDec) return changeCond(d.rec, d.condDec, "dec");
   if (d.condDel) return changeCond(d.rec, d.condDel, "del");
   if (d.roll !== undefined && d.mod !== undefined) {
-    const total = rollCheck(d.roll, Number(d.mod));
+    if (d.atk) { const [k, n] = d.atk.split("|"); ui.lastAtk = { ...ui.lastAtk, [k]: Number(n) }; }
+    const total = rollCheck(d.roll, Number(d.mod), d.xnote);
     // Бросок инициативы с листа во время боя — сразу в трекер
     const rec = activeRec();
     if (combat && rec && d.roll.startsWith("Инициатива")) updateRec(rec.id, (s) => { s.init = { enc: combat.id, v: total }; });
@@ -1741,10 +1836,18 @@ app.addEventListener("click", (ev) => {
   if (d.partyView) { ui.partyView = d.partyView; return render(); }
   if (d.invD) return invChange(d.rec, d.inv, Number(d.invD), !!d.use);
   if (d.invDel) return invDelete(d.rec, d.invDel);
-  if (d.dmg !== undefined) {
-    const w = activeChar().weapons[Number(d.dmg)];
-    return rollDamage(w.name, w.damage, w.extra, !!d.crit);
+  if (d.dmg !== undefined) return rollWeaponDamage(Number(d.dmg), !!d.crit);
+  if (d.wopt) {
+    const [k, opt] = d.wopt.split("|");
+    ui.wopt = { ...ui.wopt, [k]: { ...ui.wopt?.[k], [opt]: !ui.wopt?.[k]?.[opt] } };
+    return render();
   }
+  if (d.wvt !== undefined) {
+    const [k, t] = d.wvt.split("|");
+    ui.wopt = { ...ui.wopt, [k]: { ...ui.wopt?.[k], vt: t || null } };
+    return render();
+  }
+  if (d.wtEdit) { ui.wtEdit = ui.wtEdit === d.wtEdit ? null : d.wtEdit; return render(); }
   if (d.slot) {
     const n = Number(d.n);
     const [ci, rank] = d.slot.split(":").map(Number);
@@ -1817,6 +1920,17 @@ app.addEventListener("click", (ev) => {
       }, `Состояние: продолжительный урон ${val}`);
     }
     case "end-turn": return endTurn(d.rec);
+    case "wt-save": case "wt-reset": {
+      const rec = activeRec();
+      const w = activeChar()?.weapons[Number(d.w)];
+      if (!rec || !w) return;
+      const val = d.action === "wt-save" ? document.getElementById("wt-" + d.w)?.value.trim() ?? "" : null;
+      ui.wtEdit = null;
+      return updateRec(rec.id, (s) => {
+        s.wt ||= {};
+        if (val === null || val === defaultTraits(w.baseName)) delete s.wt[w.baseName]; else s.wt[w.baseName] = val;
+      }, `Признаки «${w.name}»: ${val === null ? "из таблицы" : val || "нет"}`);
+    }
     case "combat-start": return startCombat();
     case "combat-next": return nextTurn();
     case "combat-end":
