@@ -144,6 +144,18 @@ for pack, kind in PACKS.items():
         entries[shard(d["name"])].append(e)
         count += 1
 
+# Голые ссылки {{R:Name}} в русском тексте получают русское название цели, если оно есть
+RN = {}
+for list_ in entries.values():
+    for e in list_:
+        if e.get("rn"): RN.setdefault(norm(e["n"]), e["rn"])
+def _label(m):
+    rn = RN.get(norm(m.group(1)))
+    return "{{R:%s|%s}}" % (m.group(1), rn) if rn else m.group(0)
+for list_ in entries.values():
+    for e in list_:
+        if e.get("ru"): e["ru"] = re.sub(r"\{\{R:([^}|]+)\}\}", _label, e["ru"])
+
 os.makedirs(OUT, exist_ok=True)
 for f in glob.glob(os.path.join(OUT, "*.json")): os.remove(f)
 total = 0
