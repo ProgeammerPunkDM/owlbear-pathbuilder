@@ -7,14 +7,15 @@ import { diffBuilds } from "./diff.js";
 import { CONDITIONS, ORDER, expand, penalties, applyConditions, label as condLabel, describe as condDescribe } from "./conditions.js";
 import {
   configure, cloudOn, campaign, testCloud, saveRecCloud, saveBuildCloud, addVersionCloud, addEventCloud,
-  listEventsCloud, listCharsCloud, getBuildCloud, exportCloud, adminStatus, adminVerify, adminSetPassword, deleteCharCloud, clearHistoryCloud,
+  listEventsCloud, listSessionEventsCloud, listCharsCloud, getBuildCloud, exportCloud, adminStatus, adminVerify, adminSetPassword, deleteCharCloud, clearHistoryCloud,
 } from "./cloud.js";
 import { rollDie, rollFormula, leadingFormula, fmtMod } from "./dice.js";
 import {
   NS, LINK_KEY, ROLL_CHANNEL, CHAR_PREFIX, OLD_PARTY_PREFIX, OLD_STORE_KEY,
   getBuild, setBuild, removeBuild, getActive, setActive, legacyChars, rosterFrom, hpState,
-  SETTINGS_KEY, SESSION_KEY, STATS_PREFIX, newId,
+  SETTINGS_KEY, SESSION_KEY, STATS_PREFIX, newId, COMBAT_KEY,
 } from "./shared.js";
+import { combatants, startTurnActions, condText } from "./combat.js";
 
 // ?token=<id> — окно открыто из контекстного меню токена
 const TOKEN_ID = new URLSearchParams(location.search).get("token");
@@ -31,6 +32,7 @@ let ui = { tab: "main", hidden: false, skillFilter: "", log: [], status: "", bus
 let settings = {}; // { freeArchetype, cloud: { url, key, campaign } }
 let session = { n: 1 };
 let stats = {}; // charId -> удача за текущую сессию
+let combat = null; // текущий бой: { id, round, turn, npcs }
 let foreign = null; // окно токена чужого персонажа: { charId, name }
 const computed = new Map();
 
@@ -65,6 +67,7 @@ function readMeta(meta) {
   roster = rosterFrom(meta);
   settings = meta?.[SETTINGS_KEY] || {};
   session = meta?.[SESSION_KEY] || { n: 1 };
+  combat = meta?.[COMBAT_KEY] || null;
   stats = {};
   for (const [k, v] of Object.entries(meta || {})) if (k.startsWith(STATS_PREFIX) && v) stats[k.slice(STATS_PREFIX.length)] = v;
   configure(settings.cloud);
@@ -173,6 +176,7 @@ function rollCheck(label, mod) {
   if (rec) addStats(rec.id, (s) => { s.n++; s.sum += d; if (d === 20) s.n20++; if (d === 1) s.n1++; });
   sendRoll(`${c?.name ?? ctx.playerName}: ${label} — 🎲${d} ${fmtMod(mod)} = ${d + mod}${tag}${note ? ` (с учётом: ${note})` : ""}`, variant,
     { label, d20: d, mod, total: d + mod });
+  return d + mod;
 }
 
 function rollDamage(label, formula, extras = [], crit = false) {
@@ -464,7 +468,7 @@ function renderAsk() {
 // ---------- отрисовка ----------
 const TABS = [
   ["main", "Лист"], ["skills", "Навыки"], ["attacks", "Атаки"], ["spells", "Магия"],
-  ["feats", "Черты"], ["gear", "Вещи"], ["history", "История"], ["party", "Группа"], ["chars", "⚙"],
+  ["feats", "Черты"], ["gear", "Вещи"], ["history", "История"], ["combat", "Бой"], ["party", "Группа"], ["chars", "⚙"],
 ];
 
 function render() {
@@ -482,19 +486,20 @@ function render() {
   let body;
   if (ui.tab === "chars") body = renderChars();
   else if (ui.tab === "party") body = renderParty();
+  else if (ui.tab === "combat") body = renderCombat();
   else if (!c) body = renderWaiting(rec);
   else if (ui.tab === "skills") body = renderSkills(c);
   else if (ui.tab === "attacks") body = renderAttacks(c);
   else if (ui.tab === "spells") body = renderSpells(c, rec.st);
   else if (ui.tab === "feats") body = renderFeats(c, rec);
   else if (ui.tab === "history") body = renderHistory(rec);
-  else if (ui.tab === "gear") body = renderGear(c);
+  else if (ui.tab === "gear") body = renderGear(c, rec);
   else body = renderMain(c, rec.st);
 
   app.innerHTML = `
     ${c ? renderHeader(c, rec.st) : `<div class="header"><div class="title">Pathfinder 2e · Pathbuilder</div>
       <div class="sub">${isGM() ? "Вы ГМ" : esc(ctx.playerName)}</div></div>`}
-    ${c && sheetTabs.has(ui.tab) ? renderCondBar(rec, "sheet") : ""}
+    ${c && sheetTabs.has(ui.tab) ? renderActions(rec, true) + renderCondBar(rec, "sheet") : ""}
     <nav class="tabs">${tabs}</nav>
     <div class="content">${renderAsk()}${body}</div>
     ${renderLog()}`;
@@ -556,7 +561,13 @@ function renderParty() {
   if (!list.length) return `<p class="muted">В комнате пока нет персонажей.</p>`;
   const head = `<div class="session-row"><b>Сессия №${session.n}</b>
     ${isGM() ? `<button class="mini" data-action="new-session" title="Обнулить счётчики удачи">Начать новую</button>${session.n > 1 ? ` <button class="mini" data-action="undo-session" title="Вернуть предыдущий номер сессии">↶ №${session.n - 1}</button>` : ""}` : ""}</div>`;
-  return head + list.map(partyCard).join("");
+  const views = isGM()
+    ? `<div class="chips"><button class="chip ${ui.partyView !== "table" ? "on" : ""}" data-party-view="cards">Карточки</button>
+        <button class="chip ${ui.partyView === "table" ? "on" : ""}" data-party-view="table">Таблица</button>
+        <button class="mini" data-action="party-report" title="Итоги текущей сессии текстом">📋 Отчёт о сессии</button></div>`
+    : "";
+  const report = ui.report ? renderReport() : "";
+  return head + views + report + (isGM() && ui.partyView === "table" ? renderPartyTable(list) : list.map(partyCard).join(""));
 }
 
 function renderForeign() {
@@ -824,18 +835,86 @@ function renderFeats(c, rec) {
   return renderFA(c, rec) + specials + featHtml;
 }
 
-function renderGear(c) {
+// ---------- снаряжение и расходники ----------
+const CONSUMABLE = /potion|elixir|scroll|talisman|bomb|\boil\b|arrow|bolt|ammunition|mutagen|bandage|snare|draught|tonic|poison|venom|catalyst|spellheart|fulu|alchemist's fire|acid flask|bottled|sling bullet|healer's gel|ration|torch|зель|эликсир|свит|талисман|бомб|стрел|болт|яд|мутаген|паёк|факел/i;
+const isConsumable = (name) => CONSUMABLE.test(name);
+
+/** Снаряжение с учётом потраченного: st.inv = { имя: { b: кол-во в билде, q: сейчас, x: 1 если добавлено вручную } } */
+function gearList(c, rec) {
+  const inv = rec?.st?.inv || {};
+  const list = c.equipment.map((it) => {
+    const o = inv[it.name];
+    // Если в Pathbuilder количество изменилось (купили, обновили билд) — верим билду
+    return { ...it, base: it.qty, qty: o && o.b === it.qty ? o.q : it.qty, extra: false };
+  });
+  for (const [name, o] of Object.entries(inv)) if (o.x) list.push({ name, qty: o.q, base: null, extra: true });
+  return list;
+}
+
+function invChange(id, name, delta, use) {
+  const rec = roster[id];
+  const c = charOf(rec);
+  if (!c || !canEditConds(rec)) return;
+  const item = gearList(c, rec).find((x) => x.name === name);
+  if (!item) return;
+  const next = Math.max(0, item.qty + delta);
+  if (next === item.qty) return notify(`«${name}» закончилось`, "WARNING");
+  updateRec(id, (s) => {
+    s.inv ||= {};
+    s.inv[name] = item.extra ? { b: null, q: next, x: 1 } : { b: item.base, q: next };
+    if (!item.extra && next === item.base) delete s.inv[name];
+  }, `${use ? "Использовано" : "Снаряжение"}: ${name} ${item.qty} → ${next}`, { item: name, d: next - item.qty, use: !!use });
+  if (use) sendRollFor(rec, `${rec.name} использует «${name}» (осталось ${next})`);
+}
+
+function invAdd(id) {
+  const name = document.getElementById("invName")?.value.trim();
+  const q = Math.max(1, parseInt(document.getElementById("invQty")?.value, 10) || 1);
+  if (!name) return;
+  const rec = roster[id];
+  const c = charOf(rec);
+  const item = c && gearList(c, rec).find((x) => x.name.toLowerCase() === name.toLowerCase());
+  if (item) return invChange(id, item.name, q);
+  updateRec(id, (s) => { s.inv ||= {}; s.inv[name] = { b: null, q, x: 1 }; }, `Снаряжение: добавлено ${name} ×${q}`, { item: name, d: q });
+}
+
+function invDelete(id, name) {
+  updateRec(id, (s) => { if (s.inv) delete s.inv[name]; }, `Снаряжение: убрано ${name}`);
+}
+
+function renderGear(c, rec) {
   const m = c.money;
   const money = ["pp", "gp", "sp", "cp"]
     .map((k, i) => `<span class="pill">${m[k] || 0} ${["пм", "зм", "см", "мм"][i]}</span>`)
     .join(" ");
-  const items = c.equipment
-    .map(
-      (it) => `<div class="feat"><span class="lvl">${it.qty}×</span>
-        <a href="${aon(it.name)}" target="_blank" rel="noopener">${esc(it.name)}</a>${it.invested ? ` <span class="pill small">вложено</span>` : ""}</div>`
-    )
-    .join("");
-  return `<div class="card">${money}</div><div class="card">${items || `<span class="muted">Пусто</span>`}</div>`;
+  const can = canEditConds(rec);
+  const rid = esc(rec.id);
+  const list = gearList(c, rec);
+  const row = (it, cons) => {
+    const n = esc(it.name);
+    const ctrls = !can ? "" : cons
+      ? `<button class="mini" data-inv="${n}" data-inv-d="-1" data-use="1" data-rec="${rid}" title="Потратить 1 и сообщить всем" ${it.qty ? "" : "disabled"}>Исп.</button>
+         <button class="mini" data-inv="${n}" data-inv-d="1" data-rec="${rid}" title="+1">+</button>`
+      : `<button class="mini" data-inv="${n}" data-inv-d="-1" data-rec="${rid}" title="−1">−</button>
+         <button class="mini" data-inv="${n}" data-inv-d="1" data-rec="${rid}" title="+1">+</button>`;
+    const del = can && it.extra ? `<button class="mini" data-inv-del="${n}" data-rec="${rid}" title="Убрать">×</button>` : "";
+    const changed = it.base !== null && it.qty !== it.base ? ` <span class="muted small">(в билде ${it.base})</span>` : "";
+    return `<div class="feat inv ${it.qty ? "" : "dim"}"><span class="lvl">${it.qty}×</span>
+      <a href="${aon(it.name)}" target="_blank" rel="noopener">${esc(it.name)}</a>${it.invested ? ` <span class="pill small">вложено</span>` : ""}${it.extra ? ` <span class="pill small">добавлено</span>` : ""}${changed}
+      <span class="sp"></span>${ctrls}${del}</div>`;
+  };
+  const cons = list.filter((it) => isConsumable(it.name));
+  const rest = list.filter((it) => !isConsumable(it.name));
+  const add = can
+    ? `<div class="custom"><input id="invName" placeholder="Новый предмет, напр. Healing Potion (Minor)"/>
+        <input id="invQty" type="number" min="1" value="1" class="qty"/><button data-action="inv-add" data-rec="${rid}">Добавить</button></div>`
+    : "";
+  return `<div class="card"><div class="pills">${money}</div></div>
+    <div class="card"><div class="wname">Расходники</div>
+      ${cons.map((it) => row(it, true)).join("") || `<span class="muted small">Зелий, свитков, боеприпасов и т. п. нет</span>`}
+      ${add}</div>
+    <div class="card"><div class="wname">Снаряжение</div>${rest.map((it) => row(it, false)).join("") || `<span class="muted">Пусто</span>`}</div>
+    <p class="muted small">Количество из Pathbuilder меняется только здесь; если в Pathbuilder оно изменится, при обновлении билда возьмётся новое.</p>`;
 }
 
 function renderLog() {
@@ -844,6 +923,307 @@ function renderLog() {
     .slice(0, 4)
     .map((l) => `<div class="${l.hidden ? "hid" : ""}">${l.hidden ? "🔒 " : ""}${esc(l.text)}</div>`)
     .join("")}</div>`;
+}
+
+// ---------- бой: инициатива и действия ----------
+const inCombat = (rec) => !!combat && rec?.st?.init?.enc === combat.id;
+
+function setCombat(next) {
+  combat = next;
+  render();
+  return setMeta({ [COMBAT_KEY]: next ?? undefined }).catch((e) => notify("Не удалось сохранить бой: " + e.message, "ERROR"));
+}
+
+function startCombat() {
+  const next = { id: newId(), round: 0, turn: null, npcs: [] };
+  combat = next;
+  setMeta({ [COMBAT_KEY]: next, [SESSION_KEY]: { ...session, fights: (session.fights || 0) + 1 } });
+  // Персонажи, выданные игрокам, сразу участвуют; инициативу бросают сами
+  for (const rec of Object.values(roster)) if (rec.owner) joinCombat(rec.id);
+  sendRollFor(null, "⚔ Бой! Бросайте инициативу", "WARNING");
+}
+
+function joinCombat(id, v = null) {
+  if (!combat || !roster[id]) return;
+  updateRec(id, (s) => { s.init = { enc: combat.id, v }; });
+}
+
+const INIT_SKILLS = () => [["perception", "Восприятие"], ...SKILLS.map(([k, , ru]) => [k, ru])];
+
+function rollInit(id) {
+  const rec = roster[id];
+  const c = sheetOf(rec);
+  if (!c || !combat) return notify("Нет листа персонажа", "ERROR");
+  const key = ui.initSkill?.[id] || "perception";
+  const sk = key === "perception" ? { label: "Восприятие", value: c.perception.value } : c.skills.find((x) => x.key === key);
+  const mod = sk.value;
+  const d = rollDie(20);
+  const total = d + mod;
+  addStats(id, (s) => { s.n++; s.sum += d; if (d === 20) s.n20++; if (d === 1) s.n1++; });
+  updateRec(id, (s) => { s.init = { enc: combat.id, v: total }; });
+  const text = `${rec.name}: инициатива (${sk.label}) — 🎲${d} ${fmtMod(mod)} = ${total}${d === 20 ? " — НАТ. 20!" : d === 1 ? " — нат. 1" : ""}`;
+  logEvent("roll", text, { label: "Инициатива", d20: d, mod, total }, rec);
+  sendRollFor(rec, text, d === 20 ? "SUCCESS" : d === 1 ? "ERROR" : "DEFAULT");
+}
+
+function setInit(key, raw) {
+  const v = raw === "" ? null : Number(raw);
+  if (v !== null && !Number.isFinite(v)) return;
+  const [kind, id] = [key.slice(0, 1), key.slice(2)];
+  if (kind === "c") return updateRec(id, (s) => { s.init = { enc: combat.id, v }; });
+  setCombat({ ...combat, npcs: combat.npcs.map((n) => (n.id === id ? { ...n, init: v } : n)) });
+}
+
+function removeCombatant(key) {
+  const [kind, id] = [key.slice(0, 1), key.slice(2)];
+  if (kind === "c") updateRec(id, (s) => { delete s.init; delete s.act; });
+  else setCombat({ ...combat, npcs: combat.npcs.filter((n) => n.id !== id) });
+}
+
+function addNpc() {
+  const name = document.getElementById("npcName")?.value.trim();
+  const raw = document.getElementById("npcInit")?.value.trim() || "";
+  const count = Math.max(1, Math.min(12, parseInt(document.getElementById("npcCount")?.value, 10) || 1));
+  const hidden = !!document.getElementById("npcHidden")?.checked;
+  if (!name) return notify("Введите имя противника", "WARNING");
+  const npcs = [];
+  const rolls = [];
+  for (let i = 1; i <= count; i++) {
+    let init = null;
+    if (/^[+-]\d+$/.test(raw)) { // модификатор — бросаем d20
+      const d = rollDie(20);
+      init = d + Number(raw);
+      rolls.push(`🎲${d}${raw}=${init}`);
+    } else if (raw !== "" && Number.isFinite(Number(raw))) init = Number(raw);
+    npcs.push({ id: newId(), name: count > 1 ? `${name} ${i}` : name, init, hidden });
+  }
+  if (rolls.length) notify(`${name}: инициатива ${rolls.join(", ")}`);
+  ui.npcDraft = null;
+  setCombat({ ...combat, npcs: [...(combat.npcs || []), ...npcs] });
+}
+
+/** Начало хода персонажа: действия с учётом Ошеломлён/Замедлен/Ускорен, реакция возвращается */
+function startTurn(id) {
+  updateRec(id, (s) => {
+    s.conds ||= {};
+    const a = startTurnActions(s.conds);
+    if ((Number(s.conds.stunned) || 0) !== a.stunned) {
+      if (a.stunned) s.conds.stunned = a.stunned; else delete s.conds.stunned;
+    }
+    s.act = { enc: combat.id, max: a.max, used: 0, r: false };
+  });
+}
+
+function nextTurn() {
+  if (!combat) return;
+  const order = combatants(combat, roster).filter((x) => typeof x.init === "number");
+  if (!order.length) return notify("Сначала бросьте или впишите инициативу", "WARNING");
+  let round = combat.round || 0;
+  const idx = order.findIndex((x) => x.key === combat.turn);
+  if (round && idx >= 0 && order[idx].pc) endTurn(order[idx].rec.id);
+  let ni;
+  if (!round) { round = 1; ni = 0; }
+  else { ni = idx + 1; if (ni >= order.length) { ni = 0; round++; } }
+  const cur = order[ni];
+  if (cur.pc) startTurn(cur.rec.id);
+  setCombat({ ...combat, round, turn: cur.key });
+}
+
+function renderActions(rec, banner) {
+  const a = rec?.st?.act;
+  if (!inCombat(rec)) return "";
+  const mine = combat.round && combat.turn === "c:" + rec.id;
+  const head = banner ? `<span class="muted small">${combat.round ? `Раунд ${combat.round}${mine ? " · <b class=\"ok\">ваш ход</b>" : ""}` : "Бой: бросьте инициативу"}</span>` : "";
+  if (!a || a.enc !== combat.id) return banner ? `<div class="acts">${head}</div>` : "";
+  const can = canEditConds(rec);
+  const rid = esc(rec.id);
+  const dis = can ? "" : "disabled";
+  const pips = Array.from({ length: a.max }, (_, i) =>
+    `<button class="act ${i < a.used ? "used" : ""}" data-act="${i}" data-rec="${rid}" ${dis} title="Действие ${i + 1}">◆</button>`).join("");
+  const adj = can && banner
+    ? `<button class="x" data-act-adj="-1" data-rec="${rid}" title="Убрать действие">−</button><button class="x" data-act-adj="1" data-rec="${rid}" title="Добавить действие">+</button>`
+    : "";
+  return `<div class="acts ${mine ? "mine" : ""}">${head}${pips || `<span class="muted small">нет действий</span>`}
+    <button class="act r ${a.r ? "used" : ""}" data-react data-rec="${rid}" ${dis} title="Реакция">⟲</button>${adj}</div>`;
+}
+
+function combatRow(x, on) {
+  const can = isGM() || (x.pc && x.rec.owner === ctx.playerId);
+  const ini = can
+    ? `<input class="ini" type="number" value="${x.init ?? ""}" data-init="${esc(x.key)}" title="Инициатива (можно вписать вручную)"/>`
+    : `<span class="ini">${x.init ?? "—"}</span>`;
+  const del = isGM() ? `<button class="mini" data-cb-del="${esc(x.key)}" title="Убрать из боя">×</button>` : "";
+  if (!x.pc) {
+    const eye = isGM() ? `<button class="mini" data-npc-hide="${esc(x.npc.id)}" title="${x.hidden ? "Скрыт от игроков" : "Виден игрокам"}">${x.hidden ? "🙈" : "👁"}</button>` : "";
+    return `<div class="cb-row npc ${on ? "on" : ""}">${ini}<div class="cb-main"><b>${esc(x.name)}</b></div>${eye}${del}</div>`;
+  }
+  const opts = INIT_SKILLS().map(([k, l]) => `<option value="${k}" ${(ui.initSkill?.[x.rec.id] || "perception") === k ? "selected" : ""}>${esc(l)}</option>`).join("");
+  const roll = can ? `<select class="ini-skill" data-init-skill="${esc(x.rec.id)}" title="Чем бросать инициативу">${opts}</select>
+    <button class="mini" data-init-roll="${esc(x.rec.id)}" title="Бросить инициативу">🎲</button>` : "";
+  const ct = condText(x.rec);
+  return `<div class="cb-row pc ${on ? "on" : ""}">${ini}<div class="cb-main"><b>${esc(x.name)}</b>
+      ${healthHtml(x.rec)}${ct ? `<div class="muted small">${esc(ct)}</div>` : ""}${renderActions(x.rec, false)}</div>
+    <div class="cb-side">${roll}${del}</div></div>`;
+}
+
+function renderCombat() {
+  if (!combat) {
+    return isGM()
+      ? `<div class="card"><p>Боя нет.</p><button data-action="combat-start">⚔ Начать бой</button>
+          <p class="muted small">Персонажи, выданные игрокам, попадут в бой сами, остальных можно добавить.
+          Инициативу бросают кнопкой «Инициатива» на листе или здесь (можно выбрать навык, например Скрытность).</p></div>`
+      : `<p class="muted">Сейчас нет боя.</p>`;
+  }
+  const order = combatants(combat, roster);
+  const cur = order.find((x) => x.key === combat.turn);
+  const curName = !cur ? "" : cur.hidden && !isGM() ? "противник" : cur.name;
+  const canNext = isGM() || (cur?.pc && cur.rec.owner === ctx.playerId);
+  const rows = order.filter((x) => isGM() || !x.hidden).map((x) => combatRow(x, combat.round && x.key === combat.turn)).join("");
+  const mineOut = visible().filter((r) => !inCombat(r) && charOf(r));
+  const join = !isGM() && mineOut.length
+    ? mineOut.map((r) => `<button data-init-roll="${esc(r.id)}">🎲 Инициатива: ${esc(r.name)}</button>`).join(" ")
+    : "";
+  const out = Object.values(roster).filter((r) => !inCombat(r)).sort(byName);
+  const gmForms = isGM()
+    ? `<div class="card"><div class="wname">Противники и NPC</div>
+        <div class="custom"><input id="npcName" placeholder="Имя, напр. Гоблин"/>
+          <input id="npcInit" class="qty" placeholder="+7 / 15" title="+7 — бросить d20+7; 15 — готовое значение"/>
+          <input id="npcCount" class="qty" type="number" min="1" max="12" value="1" title="Сколько"/></div>
+        <div class="row-actions"><label class="toggle"><input type="checkbox" id="npcHidden"/> скрыть от игроков</label>
+          <button data-action="npc-add">Добавить</button></div>
+        ${out.length ? `<div class="custom"><select id="cbAddChar">${out.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join("")}</select>
+          <button data-action="cb-add-char">Добавить персонажа</button></div>` : ""}
+      </div>`
+    : "";
+  return `<div class="session-row"><b>${combat.round ? `Раунд ${combat.round}` : "Подготовка"}</b>
+      <span class="muted small">${combat.round ? `ход: ${esc(curName)}` : "бросайте инициативу"}</span></div>
+    <div class="row-actions">
+      ${isGM() && !combat.round ? `<button data-action="combat-next">▶ Первый ход</button>` : ""}
+      ${combat.round && canNext ? `<button data-action="combat-next">${isGM() ? "⏭ Следующий ход" : "✔ Завершить ход"}</button>` : ""}
+      ${isGM() ? `<button class="danger" data-action="combat-end">Завершить бой</button>` : ""}
+    </div>
+    ${join ? `<div class="row-actions">${join}</div>` : ""}
+    <div class="cb-list">${rows || `<p class="muted">Участников пока нет.</p>`}</div>
+    <p class="muted small">При передаче хода: у закончившего снижается «Испуган» и бросается продолжительный урон,
+      у начинающего восстанавливаются действия (с учётом Ошеломлён/Замедлен/Ускорен) и реакция. При равной инициативе противники ходят первыми.</p>
+    ${gmForms}`;
+}
+
+// ---------- группа: таблица и отчёт ----------
+function renderPartyTable(list) {
+  const cs = list.map((r) => ({ r, c: sheetOf(r), e: effSummary(r) })).filter((x) => x.c);
+  if (!cs.length) return `<p class="muted">Нет загруженных листов.</p>`;
+  const short = (n) => esc(n.split(/\s+/)[0].slice(0, 9));
+  const rows = [
+    ["ОЗ", (x) => ({ v: x.r.st.hp, t: `${x.r.st.hp}/${x.e.hpMax}` })],
+    ["КБ", (x) => ({ v: x.c.ac, t: x.c.ac })],
+    ["Восприятие", (x) => ({ v: x.c.perception.value, t: fmtMod(x.c.perception.value), r: x.c.perception.rank })],
+    ["Стойкость", (x) => ({ v: x.c.saves.fortitude.value, t: fmtMod(x.c.saves.fortitude.value), r: x.c.saves.fortitude.rank })],
+    ["Реакция", (x) => ({ v: x.c.saves.reflex.value, t: fmtMod(x.c.saves.reflex.value), r: x.c.saves.reflex.rank })],
+    ["Воля", (x) => ({ v: x.c.saves.will.value, t: fmtMod(x.c.saves.will.value), r: x.c.saves.will.rank })],
+    ["КС класса", (x) => ({ v: x.c.classDC, t: x.c.classDC })],
+    ["Скорость", (x) => ({ v: x.c.speed, t: x.c.speed })],
+    null,
+    ...SKILLS.map(([k, , ru]) => [ru, (x) => { const s = x.c.skills.find((q) => q.key === k); return { v: s.value, t: fmtMod(s.value), r: s.rank }; }]),
+  ];
+  const lores = [...new Set(cs.flatMap((x) => x.c.skills.filter((s) => s.lore).map((s) => s.key)))].sort();
+  if (lores.length) {
+    rows.push(null);
+    for (const k of lores) rows.push([skillLabel(k), (x) => { const s = x.c.skills.find((q) => q.key === k); return s ? { v: s.value, t: fmtMod(s.value), r: s.rank } : { v: -99, t: "—" }; }]);
+  }
+  const body = rows.map((row) => {
+    if (!row) return `<tr class="sep"><td colspan="${cs.length + 1}"></td></tr>`;
+    const [label, fn] = row;
+    const vals = cs.map(fn);
+    const best = Math.max(...vals.map((v) => v.v));
+    const tie = vals.filter((v) => v.v === best).length === vals.length;
+    return `<tr><th>${esc(label)}</th>${vals.map((v) =>
+      `<td class="${!tie && v.v === best && label !== "ОЗ" ? "best" : ""} ${v.r === 0 ? "dim" : ""}" ${v.r !== undefined ? `title="${PROF_NAMES[v.r] || ""}"` : ""}>${v.t}</td>`).join("")}</tr>`;
+  }).join("");
+  return `<div class="card ptable-wrap"><table class="ptable">
+      <tr><th></th>${cs.map((x) => `<th title="${esc(x.r.name)}">${short(x.r.name)}</th>`).join("")}</tr>${body}</table>
+    <div class="muted small">С учётом состояний. Зелёным — лучший в группе; бледно — без обучения.</div></div>`;
+}
+
+async function buildReport() {
+  ui.report = { text: "Собираю отчёт…" };
+  render();
+  const n = String(session.n);
+  const out = [];
+  const started = session.started ? new Date(session.started) : null;
+  out.push(`Сессия №${n}${started ? ` — начало ${started.toLocaleDateString("ru")} ${started.toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" })}` : ""}`);
+  if (session.fights) out.push(`Боёв: ${session.fights}`);
+  let events = null;
+  if (cloudOn()) {
+    try { events = await listSessionEventsCloud(n); }
+    catch (e) { out.push(`(история из облака недоступна: ${e.message})`); }
+  } else out.push("(подключите облачную базу — тогда в отчёте будут урон, лечение, состояния и предметы)");
+
+  const recs = Object.values(roster)
+    .filter((r) => r.owner || stats[r.id]?.s === session.n || events?.some((e) => e.charId === r.id))
+    .sort(byName);
+  for (const rec of recs) {
+    out.push("");
+    out.push(`▸ ${rec.name} (${rec.className} ${rec.level})${rec.ownerName ? ` — ${rec.ownerName}` : ""}`);
+    const st = stats[rec.id];
+    if (st && st.s === session.n && st.n) {
+      out.push(`  Броски d20: ${st.n}, среднее ${(st.sum / st.n).toFixed(1)}, нат.20 ×${st.n20}, нат.1 ×${st.n1}` +
+        (st.de ? `; кубы урона ${Math.round((st.ds / st.de) * 100)}% от среднего` : ""));
+    }
+    const ev = (events || []).filter((e) => e.charId === rec.id);
+    if (ev.length) {
+      let dealt = 0, crits = 0, best = null, taken = 0, healed = 0, recov = 0;
+      const conds = new Set(), items = new Map(), builds = [];
+      for (const e of ev) {
+        const d = e.data || {};
+        if (e.kind === "roll") {
+          if (String(d.label || "").startsWith("урон ")) { dealt += Number(d.total) || 0; if (d.crit) crits++; }
+          else if (typeof d.total === "number" && (!best || d.total > best.total)) best = d;
+        }
+        if (e.kind === "state") {
+          if (d.kind === "dmg") taken += Number(d.n) || 0;
+          if (d.kind === "heal") healed += Number(d.n) || 0;
+          if (d.item && d.use) items.set(d.item, (items.get(d.item) || 0) - d.d);
+          const m = /^Состояние: (.+?)(?: →|$)/.exec(e.text || "");
+          if (m) conds.add(m[1].replace(/ \d+$/, ""));
+          if (/^Проверка восстановления/.test(e.text || "")) recov++;
+        }
+        if (e.kind === "build") builds.push(e.text);
+      }
+      const bits = [];
+      if (dealt) bits.push(`урон по броскам ${dealt}${crits ? ` (критов ${crits})` : ""}`);
+      if (taken) bits.push(`получено урона ${taken}`);
+      if (healed) bits.push(`вылечено ${healed}`);
+      if (bits.length) out.push("  " + bits.join(", "));
+      if (best) out.push(`  Лучший бросок: ${best.label} — ${best.total} (🎲${best.d20})`);
+      if (recov) out.push(`  Был при смерти: проверок восстановления ${recov}`);
+      if (conds.size) out.push(`  Состояния: ${[...conds].join(", ")}`);
+      if (items.size) out.push(`  Потрачено: ${[...items].map(([k, v]) => `${k} ×${v}`).join(", ")}`);
+      for (const b of builds) out.push(`  Билд: ${b}`);
+    }
+    const ct = condText(rec);
+    out.push(`  Сейчас: ОЗ ${rec.st.hp}/${effSummary(rec).hpMax}, очки героя ${rec.st.hero ?? 1}${ct ? `, ${ct}` : ""}`);
+  }
+  ui.report = { text: out.join("\n") };
+  render();
+}
+
+function renderReport() {
+  return `<div class="card report"><div class="title-row"><b>Отчёт о сессии</b>
+      <span><button class="mini" data-action="report-copy">Копировать</button>
+      <button class="mini" data-action="report-close">×</button></span></div>
+    <textarea id="reportText" readonly rows="12">${esc(ui.report.text)}</textarea></div>`;
+}
+
+async function copyReport() {
+  const el = document.getElementById("reportText");
+  try {
+    await navigator.clipboard.writeText(ui.report.text);
+  } catch {
+    el.select();
+    document.execCommand("copy");
+  }
+  notify("Отчёт скопирован", "SUCCESS");
 }
 
 // ---------- состояния ----------
@@ -867,7 +1247,7 @@ function renderCondBar(rec, where) {
     return `<span class="cond ${def.group}" title="${tip}">${esc(condLabel(k, conds[k]))}${ctrls}</span>`;
   }).join("");
   const extra = [];
-  if (editable && (conds.frightened || conds.persistent)) extra.push(`<button class="mini" data-action="end-turn" data-rec="${esc(rec.id)}" title="Испуг −1, продолжительный урон и проверка КС 15">Конец хода</button>`);
+  if (editable && (conds.frightened || conds.persistent) && !(inCombat(rec) && combat.round)) extra.push(`<button class="mini" data-action="end-turn" data-rec="${esc(rec.id)}" title="Испуг −1, продолжительный урон и проверка КС 15">Конец хода</button>`);
   if (editable && conds.dying) extra.push(`<button class="mini danger" data-action="recovery" data-rec="${esc(rec.id)}" title="Чистая проверка КС 10 + «При смерти»">Проверка восстановления</button>`);
   const add = editable ? `<button class="mini" data-action="cond-pick" data-rec="${esc(rec.id)}">＋ Состояние</button>` : "";
   const picker = ui.condPick === rec.id + ":" + where ? renderCondPicker(rec, where) : "";
@@ -975,7 +1355,7 @@ function endTurn(id) {
       }
       if (keep.length) s.conds.persistent = keep.join(", "); else delete s.conds.persistent;
     }
-  }, () => `Конец хода: ${lines.join("; ")}`);
+  }, () => (lines.length ? `Конец хода: ${lines.join("; ")}` : null));
   if (lines.length) sendRollFor(rec, `${rec.name}: конец хода — ${lines.join("; ")}`);
 }
 
@@ -1256,6 +1636,9 @@ function renderGMSettings() {
     <div class="card"><label class="toggle"><input type="checkbox" data-action="fa-toggle" ${settings.freeArchetype ? "checked" : ""}/>
       Вариант «Свободный архетип»</label>
       <span class="muted small">Добавляет на вкладке «Черты» ячейки черт архетипа на чётных уровнях.</span></div>
+    <div class="card"><label class="toggle"><input type="checkbox" data-action="token-conds" ${settings.tokenConds !== false ? "checked" : ""}/>
+      Состояния над токенами</label>
+      <span class="muted small">Подпись с состояниями над токенами, привязанными к персонажам. Обновляется, пока ГМ в комнате.</span></div>
     <details class="card" ${cl ? "" : "open"}>
       <summary class="wname">Облачная база ${cl ? `<span class="ok">● подключена</span>` : `<span class="muted">○ не подключена</span>`}</summary>
       <div class="muted small">Хранит персонажей, их версии и историю изменений вне Owlbear. Инструкция:
@@ -1305,7 +1688,25 @@ app.addEventListener("click", (ev) => {
   if (d.condInc) return changeCond(d.rec, d.condInc, "inc");
   if (d.condDec) return changeCond(d.rec, d.condDec, "dec");
   if (d.condDel) return changeCond(d.rec, d.condDel, "del");
-  if (d.roll !== undefined && d.mod !== undefined) return rollCheck(d.roll, Number(d.mod));
+  if (d.roll !== undefined && d.mod !== undefined) {
+    const total = rollCheck(d.roll, Number(d.mod));
+    // Бросок инициативы с листа во время боя — сразу в трекер
+    const rec = activeRec();
+    if (combat && rec && d.roll.startsWith("Инициатива")) updateRec(rec.id, (s) => { s.init = { enc: combat.id, v: total }; });
+    return;
+  }
+  if (d.act !== undefined) {
+    const i = Number(d.act);
+    return updateRec(d.rec, (s) => { s.act.used = i < s.act.used ? i : i + 1; });
+  }
+  if (d.react !== undefined) return updateRec(d.rec, (s) => { s.act.r = !s.act.r; });
+  if (d.actAdj) return updateRec(d.rec, (s) => { s.act.max = Math.max(0, Math.min(5, s.act.max + Number(d.actAdj))); s.act.used = Math.min(s.act.used, s.act.max); });
+  if (d.initRoll) return rollInit(d.initRoll);
+  if (d.cbDel) return removeCombatant(d.cbDel);
+  if (d.npcHide) return setCombat({ ...combat, npcs: combat.npcs.map((n) => (n.id === d.npcHide ? { ...n, hidden: !n.hidden } : n)) });
+  if (d.partyView) { ui.partyView = d.partyView; return render(); }
+  if (d.invD) return invChange(d.rec, d.inv, Number(d.invD), !!d.use);
+  if (d.invDel) return invDelete(d.rec, d.invDel);
   if (d.dmg !== undefined) {
     const w = activeChar().weapons[Number(d.dmg)];
     return rollDamage(w.name, w.damage, w.extra, !!d.crit);
@@ -1382,6 +1783,21 @@ app.addEventListener("click", (ev) => {
       }, `Состояние: продолжительный урон ${val}`);
     }
     case "end-turn": return endTurn(d.rec);
+    case "combat-start": return startCombat();
+    case "combat-next": return nextTurn();
+    case "combat-end":
+      return askConfirm("Завершить бой? Порядок инициативы будет очищен.", "Завершить", () => setCombat(null));
+    case "npc-add": return addNpc();
+    case "cb-add-char": {
+      const id = document.getElementById("cbAddChar")?.value;
+      if (id) joinCombat(id);
+      return;
+    }
+    case "party-report": return buildReport();
+    case "report-close": ui.report = null; return render();
+    case "report-copy": return copyReport();
+    case "inv-add": return invAdd(d.rec);
+    case "token-conds": return saveSettings({ ...settings, tokenConds: t.checked });
     case "recovery": return recoveryCheck(d.rec);
     case "admin-save": return saveAdminPass();
     case "admin-forget": localStorage.removeItem(ADMIN_KEY); ui.adminMsg = ""; return render();
@@ -1448,6 +1864,8 @@ app.addEventListener("change", async (ev) => {
     if (rec.owner) notify(`«${rec.name}» выдан игроку ${rec.ownerName}`, "SUCCESS");
     return;
   }
+  if (t.dataset.init) return setInit(t.dataset.init, t.value);
+  if (t.dataset.initSkill) { ui.initSkill = { ...ui.initSkill, [t.dataset.initSkill]: t.value }; return; }
   if (t.dataset.faFeat) {
     const lvl = t.dataset.faFeat;
     const name = t.value.trim();

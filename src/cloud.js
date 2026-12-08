@@ -101,3 +101,9 @@ export const deleteCharCloud = (pass, id) =>
   rpc("pf2_delete_character", { admin_password: pass, p_campaign: cfg.campaign, p_id: id });
 export const clearHistoryCloud = (pass, { charId = null, session = null, kind = null } = {}) =>
   rpc("pf2_clear_history", { admin_password: pass, p_campaign: cfg.campaign, p_char_id: charId, p_session: session, p_kind: kind });
+
+/** Все события кампании за одну сессию (для отчёта) */
+export async function listSessionEventsCloud(session, limit = 5000) {
+  const rows = await req(`events?campaign=${eq(cfg.campaign)}&session=${eq(session)}&order=t&limit=${limit}`);
+  return rows.map((r) => ({ id: r.id, charId: r.char_id, t: Number(r.t), kind: r.kind, by: r.by_name, session: r.session, text: r.text, data: r.data }));
+}

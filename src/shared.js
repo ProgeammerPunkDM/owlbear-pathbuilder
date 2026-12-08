@@ -92,3 +92,7 @@ export function localBuildIds() {
 export function newId() {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
+
+// ---------- бой и подписи на токенах ----------
+export const COMBAT_KEY = `${NS}/combat`; // { id, round, turn, npcs: [{ id, name, init, hidden }] }
+export const LABEL_KEY = `${NS}/condlabel`; // метка подписи состояний на токене: { of: tokenId }

@@ -148,3 +148,47 @@ button.danger:hover:not(:disabled) { background: #d32f2f; }
 .cgroup > span { width: 100%; }
 .cpick { font-size: 12px; padding: 3px 8px; border-radius: 999px; }
 .cpick.on { background: var(--chip-hover); border-color: var(--primary); }
+
+/* ---- бой ---- */
+.acts { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; padding: 4px 12px 0; }
+.cb-row .acts { padding: 4px 0 0; }
+.acts.mine { background: rgba(80, 200, 120, .12); border-radius: 8px; }
+.acts > .muted { margin-right: 6px; }
+.act { width: 26px; height: 26px; padding: 0; border-radius: 6px; font-size: 14px; line-height: 1;
+  background: var(--primary); color: #fff; border: none; cursor: pointer; }
+.act.used { background: transparent; color: var(--muted); outline: 1px dashed var(--muted); }
+.act.r { border-radius: 50%; margin-left: 6px; background: #3f7fbf; color: #fff; }
+.act.r.used { background: transparent; color: var(--muted); }
+.act:disabled { cursor: default; }
+.acts .x { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 14px; }
+.ok { color: #5fcf80; }
+.cb-list { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+.cb-row { display: flex; gap: 8px; align-items: flex-start; padding: 8px; border-radius: 10px;
+  background: rgba(255, 255, 255, .04); border: 1px solid rgba(255, 255, 255, .08); }
+.cb-row.on { border-color: var(--primary); background: rgba(160, 120, 255, .14); }
+.cb-row.npc { align-items: center; }
+.cb-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.cb-side { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; justify-content: flex-end; max-width: 45%; }
+.ini { width: 52px; flex: 0 0 auto; text-align: center; font-weight: 700; font-size: 15px; padding: 4px 2px !important; box-sizing: border-box; }
+span.ini { display: inline-block; padding-top: 4px; }
+.ini-skill { max-width: 110px; font-size: 12px; }
+input.qty { width: 64px; flex: 0 0 auto; }
+.session-row .muted { margin-left: 8px; }
+
+/* ---- таблица группы и отчёт ---- */
+.ptable-wrap { overflow-x: auto; }
+.ptable { border-collapse: collapse; font-size: 12px; width: 100%; }
+.ptable th, .ptable td { padding: 3px 4px; text-align: center; white-space: nowrap; }
+.ptable th:first-child { text-align: left; color: var(--muted); font-weight: 500; }
+.ptable tr:first-child th { color: var(--text); font-weight: 700; }
+.ptable tr:nth-child(even) td { background: rgba(255, 255, 255, .03); }
+.ptable td.best { color: #5fcf80; font-weight: 700; }
+.ptable td.dim { opacity: .5; }
+.ptable tr.sep td { height: 6px; }
+.report textarea { width: 100%; box-sizing: border-box; font: 12px/1.4 ui-monospace, monospace; resize: vertical;
+  background: rgba(0, 0, 0, .2); color: var(--text); border: 1px solid rgba(255, 255, 255, .12); border-radius: 8px; padding: 6px; }
+
+/* ---- снаряжение ---- */
+.feat.inv { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.feat.inv .sp { flex: 1; }
+.feat.inv.dim { opacity: .55; }
