@@ -71,3 +71,24 @@ export function hpState(hp, max) {
   if (p > 0.3) return { label: "Средне ранен", cls: "s-mid" };
   return { label: "Сильно ранен", cls: "s-heavy" };
 }
+
+// ---------- история, сессии, настройки ----------
+export const LOG_CHANNEL = `${NS}/log`; // события игроков -> фон ГМ (пишет в базу)
+export const HIST_REQ = `${NS}/hist-req`;
+export const HIST_RES = `${NS}/hist-res`;
+export const SESSION_KEY = `${NS}/session`; // { id, n, started }
+export const SETTINGS_KEY = `${NS}/settings`; // { freeArchetype }
+export const STATS_PREFIX = `${NS}/stats/`; // удача за сессию, по персонажу
+
+export function localBuildIds() {
+  const ids = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k.startsWith(BUILD_PREFIX)) ids.push(k.slice(BUILD_PREFIX.length));
+  }
+  return ids;
+}
+
+export function newId() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+}

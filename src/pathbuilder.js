@@ -224,3 +224,34 @@ export function computeCharacter(b) {
     resistances: b.resistances || [],
   };
 }
+
+/** Чётные уровни, на которых даётся черта свободного архетипа */
+export const faLevels = (level) => Array.from({ length: Math.floor(level / 2) }, (_, i) => (i + 1) * 2);
+
+/**
+ * Применяет ручные дополнения к билду (вариант «Свободный архетип»):
+ * fa.feats  — { "2": "Champion Dedication", ... }
+ * fa.skills — { religion: 2, ... } — владение навыками, полученное от архетипа (не понижает).
+ */
+export function withExtras(build, fa) {
+  if (!fa) return build;
+  const b = { ...build, proficiencies: { ...(build.proficiencies || {}) } };
+  for (const [k, rank] of Object.entries(fa.skills || {})) {
+    if (k.startsWith("lore:")) {
+      const name = k.slice(5);
+      const lores = (b.lores || []).map((l) => (Array.isArray(l) ? [...l] : l));
+      const hit = lores.find((l) => Array.isArray(l) && l[0] === name);
+      if (hit) hit[1] = Math.max(hit[1] || 0, rank);
+      else lores.push([name, rank]);
+      b.lores = lores;
+    } else {
+      b.proficiencies[k] = Math.max(b.proficiencies[k] || 0, rank);
+    }
+  }
+  const lvl = Number(build.level) || 1;
+  const extra = Object.entries(fa.feats || {})
+    .filter(([l, name]) => name && Number(l) <= lvl)
+    .map(([l, name]) => [name, null, "Свободный архетип", Number(l)]);
+  if (extra.length) b.feats = [...(build.feats || []), ...extra];
+  return b;
+}

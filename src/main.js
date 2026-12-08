@@ -1,10 +1,18 @@
 import OBR from "@owlbear-rodeo/sdk";
 import "./style.css";
-import { ABILITIES, PROF_RANKS, PROF_NAMES, parseBuild, computeCharacter, extractPathbuilderId } from "./pathbuilder.js";
+import {
+  ABILITIES, SKILLS, PROF_RANKS, PROF_NAMES, parseBuild, computeCharacter, extractPathbuilderId, withExtras, faLevels,
+} from "./pathbuilder.js";
+import { diffBuilds } from "./diff.js";
+import {
+  configure, cloudOn, campaign, testCloud, saveRecCloud, saveBuildCloud, addVersionCloud, addEventCloud,
+  listEventsCloud, listCharsCloud, getBuildCloud, exportCloud,
+} from "./cloud.js";
 import { rollDie, rollFormula, leadingFormula, fmtMod } from "./dice.js";
 import {
   NS, LINK_KEY, ROLL_CHANNEL, CHAR_PREFIX, OLD_PARTY_PREFIX, OLD_STORE_KEY,
   getBuild, setBuild, removeBuild, getActive, setActive, legacyChars, rosterFrom, hpState,
+  SETTINGS_KEY, SESSION_KEY, STATS_PREFIX, newId,
 } from "./shared.js";
 
 // ?token=<id> — окно открыто из контекстного меню токена
@@ -19,6 +27,9 @@ const debugRole = new URLSearchParams(location.search).get("as") === "player" ? 
 const ctx = { playerId: "local", playerName: "Игрок", role: inOBR ? "PLAYER" : debugRole, players: [] };
 let roster = {}; // id -> запись персонажа в комнате
 let ui = { tab: "main", hidden: false, skillFilter: "", log: [], status: "", busy: false };
+let settings = {}; // { freeArchetype, cloud: { url, key, campaign } }
+let session = { n: 1 };
+let stats = {}; // charId -> удача за текущую сессию
 let foreign = null; // окно токена чужого персонажа: { charId, name }
 const computed = new Map();
 
@@ -29,40 +40,96 @@ const visible = () => Object.values(roster).filter(canSee).sort(byName);
 
 function activeRec() {
   let id = getActive();
-  if (!canSee(roster[id])) {
-    id = visible()[0]?.id || null;
-    setActive(id);
-  }
+  // Запасной вариант не сохраняем: иначе два открытых окна в одном браузере
+  // перезаписывают друг другу выбор через событие storage.
+  if (!canSee(roster[id])) id = visible()[0]?.id || null;
   return id ? roster[id] : null;
 }
 function charOf(rec) {
   const b = rec && getBuild(rec.id);
   if (!b) return null;
+  const key = b.v + JSON.stringify(rec.fa || {});
   const hit = computed.get(rec.id);
-  if (hit && hit.v === b.v) return hit.c;
-  const c = computeCharacter(b.build);
-  computed.set(rec.id, { v: b.v, c });
+  if (hit && hit.key === key) return hit.c;
+  const c = computeCharacter(withExtras(b.build, rec.fa));
+  computed.set(rec.id, { key, c });
   return c;
 }
 const activeChar = () => charOf(activeRec());
 
-// ---------- запись в комнату ----------
+// ---------- метаданные комнаты ----------
+function readMeta(meta) {
+  roster = rosterFrom(meta);
+  settings = meta?.[SETTINGS_KEY] || {};
+  session = meta?.[SESSION_KEY] || { n: 1 };
+  stats = {};
+  for (const [k, v] of Object.entries(meta || {})) if (k.startsWith(STATS_PREFIX) && v) stats[k.slice(STATS_PREFIX.length)] = v;
+  configure(settings.cloud);
+}
+const localMeta = {}; // вне Owlbear — имитация метаданных комнаты
+async function setMeta(update) {
+  if (inOBR) return OBR.room.setMetadata(update);
+  Object.assign(localMeta, update);
+  readMeta(localMeta);
+}
+
+// ---------- облако ----------
+const cloudTimers = {};
+function cloudError(err) {
+  console.error(err);
+  if (!ui.cloudErr) notify("Облачная база: " + err.message, "ERROR");
+  ui.cloudErr = Date.now();
+  setTimeout(() => (ui.cloudErr = 0), 60000);
+}
+function syncRecCloud(rec) {
+  if (!cloudOn()) return;
+  clearTimeout(cloudTimers[rec.id]);
+  cloudTimers[rec.id] = setTimeout(() => saveRecCloud(rec).catch(cloudError), 1500);
+}
+
+/** Запись в журнал персонажа (облако) */
+function logEvent(kind, text, data, rec = activeRec()) {
+  if (!cloudOn() || !rec) return;
+  addEventCloud({ id: newId(), t: Date.now(), charId: rec.id, kind, by: ctx.playerName, session: String(session.n), text, data })
+    .then(() => { if (ui.hist?.charId === rec.id && ui.tab === "history") loadHistory(rec, true); })
+    .catch(cloudError);
+}
+
+// ---------- запись персонажа ----------
 async function saveRec(rec) {
   roster[rec.id] = rec;
   render();
-  if (inOBR) {
-    try {
-      await OBR.room.setMetadata({ [CHAR_PREFIX + rec.id]: rec });
-    } catch (err) {
-      notify("Не удалось сохранить в комнату: " + err.message, "ERROR");
-    }
+  syncRecCloud(rec);
+  try {
+    await setMeta({ [CHAR_PREFIX + rec.id]: rec });
+  } catch (err) {
+    notify("Не удалось сохранить в комнату: " + err.message, "ERROR");
   }
 }
-function updateState(fn) {
+function updateState(fn, text, data) {
   const rec = structuredClone(activeRec());
   if (!rec) return;
   fn(rec.st, rec);
   saveRec(rec);
+  if (typeof text === "function") text = text(rec.st, rec);
+  if (text) logEvent("state", text, data, rec);
+}
+
+// ---------- удача за сессию ----------
+function addStats(charId, fn) {
+  const cur = stats[charId];
+  const s = cur && cur.s === session.n ? { ...cur } : { s: session.n, n: 0, sum: 0, n20: 0, n1: 0, ds: 0, de: 0 };
+  fn(s);
+  stats[charId] = s;
+  setMeta({ [STATS_PREFIX + charId]: s }).catch(() => {});
+}
+function luckHtml(charId) {
+  const s = stats[charId];
+  if (!s || s.s !== session.n || (!s.n && !s.de)) return `<div class="luck muted small">🎲 в этой сессии бросков ещё не было</div>`;
+  const avg = s.n ? (s.sum / s.n).toFixed(1) : "—";
+  const dmg = s.de ? Math.round((s.ds / s.de) * 100) + "%" : "—";
+  return `<div class="luck small" title="Средний результат d20 (без модификаторов); урон — сумма кубов урона относительно среднего ожидаемого">
+    🎲 d20 ср. <b>${avg}</b> (${s.n}) · нат.20 ×${s.n20} · нат.1 ×${s.n1} · кубы урона ${dmg}</div>`;
 }
 
 // ---------- утилиты ----------
@@ -77,7 +144,9 @@ async function notify(text, variant = "DEFAULT") {
 }
 
 // ---------- броски ----------
-async function sendRoll(text, variant) {
+async function sendRoll(text, variant, data) {
+  const rec = activeRec();
+  if (rec) logEvent("roll", text, data || null, rec);
   ui.log.unshift({ text, hidden: ui.hidden });
   ui.log = ui.log.slice(0, 30);
   render();
@@ -91,7 +160,10 @@ function rollCheck(label, mod) {
   let tag = "", variant = "DEFAULT";
   if (d === 20) { tag = " — НАТ. 20!"; variant = "SUCCESS"; }
   if (d === 1) { tag = " — нат. 1"; variant = "ERROR"; }
-  sendRoll(`${c?.name ?? ctx.playerName}: ${label} — 🎲${d} ${fmtMod(mod)} = ${d + mod}${tag}`, variant);
+  const rec = activeRec();
+  if (rec) addStats(rec.id, (s) => { s.n++; s.sum += d; if (d === 20) s.n20++; if (d === 1) s.n1++; });
+  sendRoll(`${c?.name ?? ctx.playerName}: ${label} — 🎲${d} ${fmtMod(mod)} = ${d + mod}${tag}`, variant,
+    { label, d20: d, mod, total: d + mod });
 }
 
 function rollDamage(label, formula, extras = [], crit = false) {
@@ -100,15 +172,25 @@ function rollDamage(label, formula, extras = [], crit = false) {
   if (!main) return notify(`Не понял формулу: ${formula}`, "ERROR");
   const bits = [`${main.total} (${main.text})`];
   let total = main.total;
+  let diceSum = 0, diceExp = 0;
+  const countDice = (r) => r.parts.forEach((p) => {
+    if (!p.dice) return;
+    const sides = Number(p.dice.split("d")[1]);
+    diceSum += p.rolls.reduce((a, b) => a + b, 0);
+    diceExp += (p.rolls.length * (sides + 1)) / 2;
+  });
+  countDice(main);
   for (const ex of extras) {
     const f = leadingFormula(ex);
     const r = f && rollFormula(f);
-    if (r) { total += r.total; bits.push(`${r.total} ${ex.replace(f, "").trim()} (${r.text})`); }
+    if (r) { total += r.total; countDice(r); bits.push(`${r.total} ${ex.replace(f, "").trim()} (${r.text})`); }
     else bits.push(ex);
   }
   if (crit) total *= 2;
+  const rec = activeRec();
+  if (rec && diceExp) addStats(rec.id, (s) => { s.ds += diceSum; s.de += diceExp; });
   sendRoll(`${c?.name ?? ctx.playerName}: урон ${label}${crit ? " (КРИТ ×2)" : ""} — ${total}  [${bits.join(" + ")}]`,
-    crit ? "WARNING" : "DEFAULT");
+    crit ? "WARNING" : "DEFAULT", { label: "урон " + label, total, crit, diceSum, diceExp });
 }
 
 // ---------- импорт ----------
@@ -122,8 +204,15 @@ function summaryOf(c) {
 function addCharacter(raw, pbId, carry) {
   const build = parseBuild(raw);
   const c = computeCharacter(build);
-  const id = pbId ? "pb" + pbId : carry?.id || "c" + Date.now();
+  let id = pbId ? "pb" + pbId : carry?.id;
+  if (!id) {
+    // Импорт файлом/текстом: тот же персонаж по имени — это обновление, а не новый персонаж
+    const same = Object.values(roster).find((r) => r.name === c.name && canSee(r));
+    if (same && confirm(`В комнате уже есть «${c.name}». Обновить его (прогресс и история сохранятся)?`)) id = same.id;
+    else id = "c" + Date.now();
+  }
   const prev = roster[id];
+  const old = getBuild(id);
   const v = Date.now();
   setBuild(id, v, build);
   const mineByDefault = !isGM();
@@ -137,11 +226,22 @@ function addCharacter(raw, pbId, carry) {
     sum: summaryOf(c),
     st: { ...st, hp: Math.min(st.hp, c.hpMax) },
   };
+  if (prev?.fa) rec.fa = prev.fa;
   setActive(id);
   ui.tab = "main";
   ui.status = "";
   saveRec(rec);
   notify(`Персонаж «${c.name}» ${prev ? "обновлён" : "добавлен в комнату"}`, "SUCCESS");
+  if (cloudOn()) {
+    saveBuildCloud(rec, build).catch(cloudError);
+    addVersionCloud(id, v, build, ctx.playerName).catch(cloudError);
+    if (old?.build) {
+      const lines = diffBuilds(old.build, build);
+      logEvent("build", lines.length ? `Обновление из Pathbuilder: ${lines.length} изм.` : "Обновление из Pathbuilder: без изменений", { lines, v }, rec);
+    } else {
+      logEvent("build", `Персонаж добавлен: ${c.ancestry} ${c.className}, ${c.level} ур.`, { v }, rec);
+    }
+  }
 }
 
 async function importById(input) {
@@ -185,7 +285,7 @@ function deleteChar(id) {
 // ---------- отрисовка ----------
 const TABS = [
   ["main", "Лист"], ["skills", "Навыки"], ["attacks", "Атаки"], ["spells", "Магия"],
-  ["feats", "Черты"], ["gear", "Вещи"], ["party", "Группа"], ["chars", "⚙"],
+  ["feats", "Черты"], ["gear", "Вещи"], ["history", "История"], ["party", "Группа"], ["chars", "⚙"],
 ];
 
 function render() {
@@ -193,7 +293,7 @@ function render() {
   const rec = activeRec();
   const c = charOf(rec);
   const scroll = document.querySelector(".content")?.scrollTop || 0;
-  const sheetTabs = new Set(["main", "skills", "attacks", "spells", "feats", "gear"]);
+  const sheetTabs = new Set(["main", "skills", "attacks", "spells", "feats", "gear", "history"]);
   if (sheetTabs.has(ui.tab) && !c) ui.tab = rec ? "main" : "chars";
   const tabs = TABS.filter(([k]) => c || !sheetTabs.has(k))
     .filter(([k]) => k !== "spells" || (c && (c.casters.length || c.focus.length)))
@@ -207,7 +307,8 @@ function render() {
   else if (ui.tab === "skills") body = renderSkills(c);
   else if (ui.tab === "attacks") body = renderAttacks(c);
   else if (ui.tab === "spells") body = renderSpells(c, rec.st);
-  else if (ui.tab === "feats") body = renderFeats(c);
+  else if (ui.tab === "feats") body = renderFeats(c, rec);
+  else if (ui.tab === "history") body = renderHistory(rec);
   else if (ui.tab === "gear") body = renderGear(c);
   else body = renderMain(c, rec.st);
 
@@ -250,14 +351,16 @@ function partyCard(rec) {
       <span class="pill">КБ ${p.ac}</span><span class="pill">Восп ${fmtMod(p.perception)}</span>
       <span class="pill">Стк ${fmtMod(p.fort)}</span><span class="pill">Реа ${fmtMod(p.ref)}</span><span class="pill">Вол ${fmtMod(p.will)}</span>
       <span class="pill">КС ${p.classDC}</span><span class="pill">${p.speed} фт</span><span class="pill">Героя: ${rec.st.hero ?? 1}</span>
-    </div></div>`;
+    </div>${luckHtml(rec.id)}</div>`;
 }
 
 function renderParty() {
   if (!inOBR && !Object.keys(roster).length) return `<p class="muted">Группа видна внутри Owlbear Rodeo.</p>`;
   const list = Object.values(roster).filter((r) => isGM() || r.owner).sort(byName);
   if (!list.length) return `<p class="muted">В комнате пока нет персонажей.</p>`;
-  return list.map(partyCard).join("");
+  const head = `<div class="session-row"><b>Сессия №${session.n}</b>
+    ${isGM() ? `<button class="mini" data-action="new-session" title="Обнулить счётчики удачи">Начать новую</button>` : ""}</div>`;
+  return head + list.map(partyCard).join("");
 }
 
 function renderForeign() {
@@ -313,6 +416,7 @@ function renderChars() {
        <span class="muted small">Когда выдаст, он появится здесь. Можно и загрузить своего ниже.</span></div>`;
 
   return `${intro}
+    ${isGM() ? renderGMSettings() : ""}
     ${list.length ? `<div class="card"><div class="wname">${isGM() ? "Персонажи комнаты" : "Мои персонажи"}</div>${rows}</div>` : ""}
     ${legacyHtml}
     <details class="card" ${isGM() && !list.length ? "open" : ""}>
@@ -489,9 +593,12 @@ function renderSpells(c, e) {
   return out.join("") || `<p class="muted">Заклинаний нет.</p>`;
 }
 
-function renderFeats(c) {
+function renderFeats(c, rec) {
   const groups = {};
-  for (const f of c.feats) (groups[f.type || "Прочее"] ||= []).push(f);
+  for (const f of c.feats) {
+    if (settings.freeArchetype && f.type === "Свободный архетип") continue; // редактируются в карточке выше
+    (groups[f.type || "Прочее"] ||= []).push(f);
+  }
   const featHtml = Object.entries(groups)
     .map(
       ([type, list]) => `<div class="card"><div class="wname">${esc(type)}</div>
@@ -508,7 +615,7 @@ function renderFeats(c) {
         .map((s) => `<a href="${aon(s)}" target="_blank" rel="noopener">${esc(s)}</a>`)
         .join("")}</div></div>`
     : "";
-  return specials + featHtml;
+  return renderFA(c, rec) + specials + featHtml;
 }
 
 function renderGear(c) {
@@ -533,11 +640,253 @@ function renderLog() {
     .join("")}</div>`;
 }
 
+// ---------- вспомогательное ----------
+function skillLabel(key) {
+  if (key.startsWith("lore:")) return "Знание: " + key.slice(5);
+  return SKILLS.find((x) => x[0] === key)?.[2] || key;
+}
+
+let renderTimer = null;
+/** Перерисовка без потери фокуса в поле ввода */
+function renderSoon() {
+  const el = document.activeElement;
+  if (el && app.contains(el) && /INPUT|TEXTAREA|SELECT/.test(el.tagName) && el.type !== "checkbox") {
+    clearTimeout(renderTimer);
+    renderTimer = setTimeout(renderSoon, 800);
+    return;
+  }
+  render();
+}
+
+async function saveSettings(next) {
+  settings = next;
+  await setMeta({ [SETTINGS_KEY]: next });
+  render();
+}
+
+// ---------- свободный архетип ----------
+function renderFA(c, rec) {
+  if (!settings.freeArchetype) return "";
+  const fa = rec.fa || {};
+  const slots = faLevels(c.level)
+    .map((l) => {
+      const v = fa.feats?.[l] || "";
+      return `<div class="fa-row"><span class="lvl">${l}</span>
+        <input data-fa-feat="${l}" value="${esc(v)}" placeholder="Черта архетипа ${l} ур."/>
+        ${v ? `<a href="${aon(v)}" target="_blank" rel="noopener" title="Archives of Nethys">↗</a>` : ""}</div>`;
+    })
+    .join("");
+  const skills = Object.entries(fa.skills || {})
+    .map(([k, r]) => `<span class="pill">${esc(skillLabel(k))}: ${PROF_NAMES[r]} <button class="x" data-fa-skill-del="${esc(k)}" title="Убрать">×</button></span>`)
+    .join(" ");
+  const opts = c.skills.map((sk) => `<option value="${esc(sk.key)}">${esc(sk.label)}</option>`).join("");
+  return `<div class="card fa">
+    <div class="wname">Свободный архетип</div>
+    <div class="muted small">Дополнительная черта архетипа на каждом чётном уровне. Эффекты черт (броня, заклинания)
+      не считаются автоматически — владение навыками от посвящения добавьте ниже.</div>
+    ${slots || `<span class="muted small">Первая ячейка — на 2 уровне.</span>`}
+    <div class="wname small">Владение навыками от архетипа</div>
+    <div class="pills">${skills || `<span class="muted small">нет</span>`}</div>
+    <div class="custom">
+      <select id="faSkill">${opts}</select>
+      <select id="faRank"><option value="2">Обучен</option><option value="4">Эксперт</option><option value="6">Мастер</option><option value="8">Легенда</option></select>
+      <button data-action="fa-skill-add">Добавить</button>
+    </div></div>`;
+}
+
+// ---------- история ----------
+async function loadHistory(rec, force) {
+  if (!rec || !cloudOn()) return;
+  if (!force && ui.hist?.charId === rec.id && (ui.hist.items || ui.hist.loading)) return;
+  ui.hist = { charId: rec.id, loading: true, items: ui.hist?.charId === rec.id ? ui.hist.items : null };
+  render();
+  try {
+    ui.hist = { charId: rec.id, items: await listEventsCloud(rec.id) };
+  } catch (err) {
+    ui.hist = { charId: rec.id, error: err.message };
+  }
+  render();
+}
+
+const fmtTime = (t) => {
+  const d = new Date(t);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getDate())}.${p(d.getMonth() + 1)} ${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+
+function sessionSummary(items) {
+  const by = new Map();
+  for (const e of items) {
+    if (e.kind !== "roll" || !e.data) continue;
+    const k = e.session || "?";
+    const s = by.get(k) || { n: 0, sum: 0, n20: 0, n1: 0, ds: 0, de: 0 };
+    if (typeof e.data.d20 === "number") { s.n++; s.sum += e.data.d20; if (e.data.d20 === 20) s.n20++; if (e.data.d20 === 1) s.n1++; }
+    if (e.data.diceExp) { s.ds += e.data.diceSum; s.de += e.data.diceExp; }
+    by.set(k, s);
+  }
+  if (!by.size) return "";
+  const rows = [...by.entries()]
+    .sort((a, b) => Number(b[0]) - Number(a[0]))
+    .map(([k, s]) => `<tr><td>№${esc(k)}</td><td>${s.n ? (s.sum / s.n).toFixed(1) : "—"}</td><td>${s.n}</td>
+      <td>${s.n20}</td><td>${s.n1}</td><td>${s.de ? Math.round((s.ds / s.de) * 100) + "%" : "—"}</td></tr>`)
+    .join("");
+  return `<div class="card"><div class="wname">Удача по сессиям</div>
+    <table class="tbl"><tr><th>Сессия</th><th>ср. d20</th><th>бросков</th><th>20</th><th>1</th><th>кубы урона</th></tr>${rows}</table></div>`;
+}
+
+function renderHistory(rec) {
+  if (!cloudOn()) {
+    return `<div class="card"><b>История хранится в облачной базе.</b>
+      <span class="muted small">${isGM() ? "Подключите её на вкладке ⚙." : "ГМ ещё не подключил облачную базу."}</span></div>`;
+  }
+  loadHistory(rec);
+  const h = ui.hist?.charId === rec.id ? ui.hist : { loading: true };
+  const f = ui.histFilter || "all";
+  const chips = [["all", "Все"], ["build", "Билд"], ["state", "Прогресс"], ["roll", "Броски"]]
+    .map(([k, l]) => `<button class="chip ${f === k ? "on" : ""}" data-hist-filter="${k}">${l}</button>`).join("");
+  let list = "";
+  if (h.error) list = `<div class="status">Не удалось загрузить: ${esc(h.error)}</div>`;
+  else if (!h.items) list = `<p class="muted">Загружаю…</p>`;
+  else {
+    const items = h.items.filter((e) => f === "all" || e.kind === f);
+    list = items.length
+      ? items.map((e) => `<div class="ev ev-${esc(e.kind)}">
+          <div class="ev-h"><span>${fmtTime(e.t)}</span><span class="muted">${esc(e.by || "")} · сессия ${esc(e.session || "?")}</span></div>
+          <div>${esc(e.text)}</div>
+          ${e.data?.lines?.length ? `<ul class="diff">${e.data.lines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>` : ""}
+        </div>`).join("")
+      : `<p class="muted">Записей нет.</p>`;
+  }
+  return `${h.items ? sessionSummary(h.items) : ""}
+    <div class="chips">${chips}<button class="mini" data-action="hist-reload" title="Обновить">⟳</button></div>
+    ${list}`;
+}
+
+// ---------- облако: настройки, библиотека, экспорт ----------
+function randomCampaign() {
+  return "camp-" + Math.random().toString(36).slice(2, 8);
+}
+
+async function cloudSave() {
+  const conf = {
+    url: document.getElementById("cloudUrl").value.trim(),
+    key: document.getElementById("cloudKey").value.trim(),
+    campaign: document.getElementById("cloudCampaign").value.trim() || randomCampaign(),
+  };
+  if (!/^https:\/\/.+/.test(conf.url) && !/^http:\/\/localhost/.test(conf.url)) {
+    ui.cloudStatus = "Адрес должен начинаться с https:// (Project URL из настроек Supabase).";
+    return render();
+  }
+  ui.cloudStatus = "Проверяю подключение…";
+  render();
+  try {
+    await testCloud(conf);
+  } catch (err) {
+    ui.cloudStatus = "Не удалось подключиться: " + err.message;
+    return render();
+  }
+  await saveSettings({ ...settings, cloud: conf });
+  // выгружаем то, что уже есть в комнате
+  let n = 0;
+  for (const rec of Object.values(roster)) {
+    const b = getBuild(rec.id);
+    try {
+      if (b) await saveBuildCloud({ ...rec, v: b.v }, b.build);
+      else await saveRecCloud(rec);
+      n++;
+    } catch (err) {
+      cloudError(err);
+    }
+  }
+  ui.cloudStatus = `Подключено. Выгружено персонажей: ${n}.`;
+  render();
+}
+
+async function cloudExport() {
+  try {
+    const data = await exportCloud();
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 1)], { type: "application/json" }));
+    const a = Object.assign(document.createElement("a"), { href: url, download: `pf2e-${data.campaign}-${new Date().toISOString().slice(0, 10)}.json` });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  } catch (err) {
+    cloudError(err);
+  }
+}
+
+async function loadLibrary() {
+  ui.library = { loading: true };
+  render();
+  try {
+    ui.library = { items: await listCharsCloud() };
+  } catch (err) {
+    ui.library = { error: err.message };
+  }
+  render();
+}
+
+async function addFromLibrary(id) {
+  const row = ui.library?.items?.find((r) => r.id === id);
+  if (!row?.rec) return;
+  try {
+    const b = await getBuildCloud(id);
+    if (b) setBuild(id, b.v, b.build);
+    const rec = { ...row.rec, v: b?.v ?? row.rec.v };
+    await saveRec(rec);
+    notify(`«${rec.name}» добавлен в комнату с сохранённым прогрессом`, "SUCCESS");
+  } catch (err) {
+    cloudError(err);
+  }
+}
+
+function renderGMSettings() {
+  const cl = settings.cloud;
+  const lib = ui.library;
+  let libHtml = "";
+  if (cloudOn()) {
+    const rows = lib?.items?.filter((r) => !roster[r.id]) || [];
+    libHtml = `<div class="card"><div class="title-row"><div class="wname">Библиотека кампании</div>
+        <button class="mini" data-action="lib-load">${lib ? "⟳" : "Показать"}</button></div>
+      <div class="muted small">Персонажи из базы, которых нет в этой комнате. Добавляются с сохранённым прогрессом.</div>
+      ${lib?.loading ? `<p class="muted">Загружаю…</p>` : ""}
+      ${lib?.error ? `<div class="status">${esc(lib.error)}</div>` : ""}
+      ${lib?.items ? (rows.length ? rows.map((r) => `<div class="feat"><span class="name">${esc(r.name)}</span>
+          <span class="muted small">${esc(r.rec?.className || "")} ${r.rec?.level || ""}</span>
+          <button class="mini" data-lib-add="${esc(r.id)}">Добавить в комнату</button></div>`).join("")
+        : `<span class="muted small">Все персонажи кампании уже в комнате.</span>`) : ""}
+      </div>`;
+  }
+  return `
+    <div class="card"><label class="toggle"><input type="checkbox" data-action="fa-toggle" ${settings.freeArchetype ? "checked" : ""}/>
+      Вариант «Свободный архетип»</label>
+      <span class="muted small">Добавляет на вкладке «Черты» ячейки черт архетипа на чётных уровнях.</span></div>
+    <details class="card" ${cl ? "" : "open"}>
+      <summary class="wname">Облачная база ${cl ? `<span class="ok">● подключена</span>` : `<span class="muted">○ не подключена</span>`}</summary>
+      <div class="muted small">Хранит персонажей, их версии и историю изменений вне Owlbear. Инструкция:
+        <a href="https://github.com/ProgeammerPunkDM/owlbear-pathbuilder#облачная-база" target="_blank" rel="noopener">как подключить Supabase</a>.</div>
+      <label class="small">Project URL<input id="cloudUrl" value="${esc(cl?.url || "")}" placeholder="https://xxxx.supabase.co"/></label>
+      <label class="small">Publishable (anon) key<input id="cloudKey" value="${esc(cl?.key || "")}" placeholder="sb_publishable_... или eyJ..."/></label>
+      <label class="small">Код кампании<input id="cloudCampaign" value="${esc(cl?.campaign || randomCampaign())}"/></label>
+      <div class="muted small">Чтобы перенести персонажей в другую комнату, укажите там тот же код кампании.</div>
+      <div class="row-actions">
+        <button data-action="cloud-save">${cl ? "Сохранить" : "Подключить"}</button>
+        ${cl ? `<button data-action="cloud-export" title="Скачать всю кампанию одним файлом">Скачать копию</button>
+                <button data-action="cloud-off">Отключить</button>` : ""}
+      </div>
+      ${ui.cloudStatus ? `<div class="status">${esc(ui.cloudStatus)}</div>` : ""}
+    </details>
+    ${libHtml}`;
+}
+
 // ---------- события ----------
 function changeHp(kind) {
   const c = activeChar();
   const n = Math.abs(parseInt(document.getElementById("hpDelta")?.value, 10));
   if (!n || !c) return;
+  const before = activeRec().st;
+  const label = { dmg: "Урон", heal: "Лечение", temp: "Временные ОЗ" }[kind];
   updateState((s) => {
     if (kind === "dmg") {
       let rest = n;
@@ -545,7 +894,7 @@ function changeHp(kind) {
       s.hp = Math.max(0, s.hp - rest);
     } else if (kind === "heal") s.hp = Math.min(c.hpMax, s.hp + n);
     else if (kind === "temp") s.temp = Math.max(s.temp || 0, n);
-  });
+  }, (s) => `${label} ${n}: ОЗ ${before.hp}${before.temp ? `+${before.temp}` : ""} → ${s.hp}${s.temp ? `+${s.temp}` : ""}`, { kind, n });
 }
 
 app.addEventListener("click", (ev) => {
@@ -561,11 +910,14 @@ app.addEventListener("click", (ev) => {
   }
   if (d.slot) {
     const n = Number(d.n);
+    const [ci, rank] = d.slot.split(":").map(Number);
+    const caster = activeChar().casters[ci];
+    const total = caster?.ranks.find((r) => r.rank === rank)?.slots || 0;
     return updateState((s) => {
       s.slotsUsed ||= {};
       const used = s.slotsUsed[d.slot] || 0;
       s.slotsUsed[d.slot] = n < used ? n : n + 1;
-    });
+    }, (s) => `Ячейки ${rank} круга (${caster?.name || "заклинатель"}): потрачено ${s.slotsUsed[d.slot]}/${total}`);
   }
   if (d.focus !== undefined) {
     const max = activeChar().focusPoints;
@@ -573,23 +925,31 @@ app.addEventListener("click", (ev) => {
     return updateState((s) => {
       const avail = max - (s.focusUsed || 0);
       s.focusUsed = max - (k < avail ? k : k + 1);
-    });
+    }, (s) => `Очки фокуса: ${max - s.focusUsed}/${max}`);
   }
   if (d.select) { setActive(d.select); ui.tab = "main"; return render(); }
   if (d.delete) return deleteChar(d.delete);
   if (d.refresh) return importById(d.refresh);
   if (d.migrate) return migrateLegacy(d.migrate);
+  if (d.libAdd) return addFromLibrary(d.libAdd);
+  if (d.histFilter) { ui.histFilter = d.histFilter; return render(); }
+  if (d.faSkillDel) {
+    return updateState((s, r) => { delete r.fa.skills[d.faSkillDel]; },
+      `Свободный архетип: убрано владение навыком ${skillLabel(d.faSkillDel)}`);
+  }
 
   switch (d.action) {
     case "hidden": ui.hidden = t.checked; return;
     case "dmg": case "heal": case "temp": return changeHp(d.action);
     case "hero-": case "hero+":
-      return updateState((s) => { s.hero = Math.max(0, Math.min(3, (s.hero ?? 1) + (d.action === "hero+" ? 1 : -1))); });
+      return updateState((s) => { s.hero = Math.max(0, Math.min(3, (s.hero ?? 1) + (d.action === "hero+" ? 1 : -1))); },
+        (s) => `Очки героя: ${s.hero}`);
     case "rest":
-      updateState((s) => { s.hp = activeChar().hpMax; s.temp = 0; s.slotsUsed = {}; s.focusUsed = 0; });
+      updateState((s) => { s.hp = activeChar().hpMax; s.temp = 0; s.slotsUsed = {}; s.focusUsed = 0; },
+        "Длительный отдых: ОЗ, ячейки и фокус восстановлены");
       return notify("Длительный отдых: ОЗ, ячейки и фокус восстановлены", "SUCCESS");
     case "refocus":
-      return updateState((s) => { s.focusUsed = Math.max(0, (s.focusUsed || 0) - 1); });
+      return updateState((s) => { s.focusUsed = Math.max(0, (s.focusUsed || 0) - 1); }, "Перефокусировка: +1 очко фокуса");
     case "custom": {
       const f = document.getElementById("customFormula").value;
       const r = rollFormula(f);
@@ -597,6 +957,25 @@ app.addEventListener("click", (ev) => {
       return sendRoll(`${activeChar()?.name ?? ctx.playerName}: ${f} — ${r.total} (${r.text})`);
     }
     case "import-id": return importById(document.getElementById("pbId").value);
+    case "hist-reload": return loadHistory(activeRec(), true);
+    case "fa-skill-add": {
+      const key = document.getElementById("faSkill").value;
+      const rank = Number(document.getElementById("faRank").value);
+      return updateState((s, r) => { r.fa ||= {}; r.fa.skills ||= {}; r.fa.skills[key] = rank; },
+        `Свободный архетип: ${skillLabel(key)} — ${PROF_NAMES[rank]}`);
+    }
+    case "fa-toggle":
+      return saveSettings({ ...settings, freeArchetype: t.checked });
+    case "cloud-save": return cloudSave();
+    case "cloud-off":
+      if (!confirm("Отключить облачную базу в этой комнате? Данные в самой базе останутся.")) return;
+      return saveSettings({ ...settings, cloud: null });
+    case "cloud-export": return cloudExport();
+    case "lib-load": return loadLibrary();
+    case "new-session": {
+      if (!confirm(`Начать сессию №${session.n + 1}? Счётчики удачи обнулятся (история бросков сохранится).`)) return;
+      return setMeta({ [SESSION_KEY]: { n: session.n + 1, started: Date.now() } }).then(render);
+    }
     case "import-text":
       try { addCharacter(document.getElementById("pbText").value); }
       catch (err) { ui.status = "Ошибка: " + err.message; render(); }
@@ -631,6 +1010,12 @@ app.addEventListener("change", async (ev) => {
     if (rec.owner) notify(`«${rec.name}» выдан игроку ${rec.ownerName}`, "SUCCESS");
     return;
   }
+  if (t.dataset.faFeat) {
+    const lvl = t.dataset.faFeat;
+    const name = t.value.trim();
+    return updateState((s, r) => { r.fa ||= {}; r.fa.feats ||= {}; if (name) r.fa.feats[lvl] = name; else delete r.fa.feats[lvl]; },
+      `Свободный архетип, ${lvl} ур.: ${name || "черта убрана"}`);
+  }
   if (t.id !== "pbFile") return;
   const file = t.files?.[0];
   if (!file) return;
@@ -644,7 +1029,7 @@ app.addEventListener("change", async (ev) => {
 
 // Полный лист приходит в фоне (background.js) и кладётся в localStorage
 window.addEventListener("storage", (e) => {
-  if (e.key?.startsWith(NS)) render();
+  if (e.key?.startsWith(NS)) renderSoon();
 });
 
 // ---------- тема ----------
@@ -698,8 +1083,8 @@ if (inOBR) {
     OBR.party.onChange((pl) => { ctx.players = pl; if (ui.tab === "chars") render(); });
 
     const meta = await OBR.room.getMetadata();
-    roster = rosterFrom(meta);
-    OBR.room.onMetadataChange((m) => { roster = rosterFrom(m); render(); });
+    readMeta(meta);
+    OBR.room.onMetadataChange((m) => { readMeta(m); renderSoon(); });
 
     // Уборка ключей формата 1.x
     if (isGM()) {
@@ -725,6 +1110,7 @@ if (inOBR) {
     render();
   });
 } else {
+  readMeta(localMeta);
   if (!activeRec()) ui.tab = "chars";
   render();
 }

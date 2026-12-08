@@ -1,6 +1,7 @@
 // Фоновая часть: меню токенов, раздача и получение полных листов персонажей.
 import OBR from "@owlbear-rodeo/sdk";
-import { NS, LINK_KEY, BASE, ROLL_CHANNEL, BUILD_REQ, BUILD_RES, getActive, getBuild, setBuild, rosterFrom, pack, unpack } from "./shared.js";
+import { NS, LINK_KEY, BASE, ROLL_CHANNEL, BUILD_REQ, BUILD_RES, getActive, getBuild, setBuild, rosterFrom, pack, unpack, SETTINGS_KEY } from "./shared.js";
+import { configure, cloudOn, getBuildCloud } from "./cloud.js";
 
 const ICON = BASE + "icon.svg";
 const onCharacterLayer = { key: "layer", value: "CHARACTER" };
@@ -22,11 +23,25 @@ function requestMissing() {
     if (getBuild(id)?.v === rec.v) continue;
     if (now - (lastReq[id] || 0) < 8000) continue;
     lastReq[id] = now;
-    OBR.broadcast.sendMessage(BUILD_REQ, { id, v: rec.v }, { destination: "REMOTE" });
+    fetchBuild(id, rec);
   }
 }
 
+/** Сначала из облака, если не вышло — у других клиентов (ГМ) */
+async function fetchBuild(id, rec) {
+  if (cloudOn()) {
+    try {
+      const b = await getBuildCloud(id);
+      if (b && b.v === rec.v) return setBuild(id, b.v, b.build);
+    } catch (e) {
+      console.warn("PF2: облако недоступно", e);
+    }
+  }
+  OBR.broadcast.sendMessage(BUILD_REQ, { id, v: rec.v }, { destination: "REMOTE" });
+}
+
 function onRoster(meta) {
+  configure(meta?.[SETTINGS_KEY]?.cloud);
   roster = rosterFrom(meta);
   for (const [id, rec] of Object.entries(roster)) {
     if (owners[id] !== undefined && owners[id] !== rec.owner && rec.owner === me.id) {
