@@ -773,8 +773,22 @@ async function cloudSave() {
     key: document.getElementById("cloudKey").value.trim(),
     campaign: document.getElementById("cloudCampaign").value.trim() || randomCampaign(),
   };
+  conf.url = conf.url.replace(/\/(rest\/v1)?\/*$/, ""); // на случай вставки адреса вместе с /rest/v1/
+  ui.cloudDraft = { ...conf };
   if (!/^https:\/\/.+/.test(conf.url) && !/^http:\/\/localhost/.test(conf.url)) {
     ui.cloudStatus = "Адрес должен начинаться с https:// (Project URL из настроек Supabase).";
+    return render();
+  }
+  if (!conf.key) {
+    ui.cloudStatus = "Поле ключа пустое. Вставьте Publishable key (sb_publishable_…) или anon public key (eyJ…).";
+    return render();
+  }
+  if (conf.key.startsWith("sb_secret") || conf.key.includes("service_role")) {
+    ui.cloudStatus = "Это секретный ключ — его нельзя давать игрокам. Нужен Publishable key (sb_publishable_…) или anon public.";
+    return render();
+  }
+  if (conf.key.startsWith("http")) {
+    ui.cloudStatus = "В поле ключа вставлен адрес. Адрес — в первое поле, ключ (sb_publishable_… или eyJ…) — во второе.";
     return render();
   }
   ui.cloudStatus = "Проверяю подключение…";
@@ -843,6 +857,8 @@ async function addFromLibrary(id) {
 
 function renderGMSettings() {
   const cl = settings.cloud;
+  ui.cloudDraft ||= { campaign: cl?.campaign || randomCampaign() };
+  const dr = ui.cloudDraft;
   const lib = ui.library;
   let libHtml = "";
   if (cloudOn()) {
@@ -866,9 +882,9 @@ function renderGMSettings() {
       <summary class="wname">Облачная база ${cl ? `<span class="ok">● подключена</span>` : `<span class="muted">○ не подключена</span>`}</summary>
       <div class="muted small">Хранит персонажей, их версии и историю изменений вне Owlbear. Инструкция:
         <a href="https://github.com/ProgeammerPunkDM/owlbear-pathbuilder#облачная-база" target="_blank" rel="noopener">как подключить Supabase</a>.</div>
-      <label class="small">Project URL<input id="cloudUrl" value="${esc(cl?.url || "")}" placeholder="https://xxxx.supabase.co"/></label>
-      <label class="small">Publishable (anon) key<input id="cloudKey" value="${esc(cl?.key || "")}" placeholder="sb_publishable_... или eyJ..."/></label>
-      <label class="small">Код кампании<input id="cloudCampaign" value="${esc(cl?.campaign || randomCampaign())}"/></label>
+      <label class="small">Project URL<input id="cloudUrl" value="${esc(dr.url ?? cl?.url ?? "")}" placeholder="https://xxxx.supabase.co"/></label>
+      <label class="small">Publishable (anon) key<input id="cloudKey" value="${esc(dr.key ?? cl?.key ?? "")}" placeholder="sb_publishable_... или eyJ..."/></label>
+      <label class="small">Код кампании<input id="cloudCampaign" value="${esc(dr.campaign ?? cl?.campaign ?? "")}"/></label>
       <div class="muted small">Чтобы перенести персонажей в другую комнату, укажите там тот же код кампании.</div>
       <div class="row-actions">
         <button data-action="cloud-save">${cl ? "Сохранить" : "Подключить"}</button>
@@ -991,6 +1007,8 @@ app.addEventListener("keydown", (ev) => {
 });
 
 app.addEventListener("input", (ev) => {
+  const draftField = { cloudUrl: "url", cloudKey: "key", cloudCampaign: "campaign" }[ev.target.id];
+  if (draftField) { ui.cloudDraft = { ...ui.cloudDraft, [draftField]: ev.target.value }; return; }
   if (ev.target.id === "skillFilter") {
     ui.skillFilter = ev.target.value;
     render();
