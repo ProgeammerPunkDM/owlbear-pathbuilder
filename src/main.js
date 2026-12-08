@@ -10,7 +10,7 @@ import {
   listEventsCloud, listSessionEventsCloud, listCharsCloud, getBuildCloud, exportCloud, adminStatus, adminVerify, adminSetPassword, deleteCharCloud, clearHistoryCloud,
 } from "./cloud.js";
 import {
-  ELEMENTS, dmgRu, TRAIT_RU, isKineticist, blastDice, attenuator, characterImpulses, detectElements, evalFormula, SAVE_RU, actionsGlyph,
+  ELEMENTS, dmgRu, TRAIT_RU, JUNCTIONS, JUNCTION_KINDS, junctionsOf, hasJunction, skillJunctionBonus, dieUp, VERSATILE_BLASTS, isKineticist, blastDice, attenuator, characterImpulses, detectElements, evalFormula, SAVE_RU, actionsGlyph,
 } from "./kineticist.js";
 import { TRAITS, defaultTraits, parseTraits, traitMap, traitLabel } from "./traits.js";
 import { rollDie, rollFormula, leadingFormula, fmtMod } from "./dice.js";
@@ -63,7 +63,7 @@ function charOf(rec) {
   return c;
 }
 /** Лист с учётом состояний (все числа уже со штрафами) */
-const sheetOf = (rec) => applyConditions(charOf(rec), rec?.st?.conds);
+const sheetOf = (rec) => kinAdjust(applyConditions(charOf(rec), rec?.st?.conds), rec);
 const activeChar = () => sheetOf(activeRec());
 
 // ---------- метаданные комнаты ----------
@@ -800,7 +800,103 @@ function kinInfo(rec, c) {
   const base = charOf(rec);
   const pen = penalties(rec.st.conds, { kind: "attack", ability: "con" });
   const att = attenuator(base);
-  return { list, auto, els, att, atk: base.classDC - 10 + att + pen.total, penNote: pen.total ? condDescribe(pen.parts) : "", dc: c.classDC };
+  const featNames = new Set((c.feats || []).map((f) => String(f.name).toLowerCase().replace(/[’`]/g, "'").trim()));
+  const has = (n) => featNames.has(n.toLowerCase());
+  const versatile = (c.feats || []).some((f) => /^versatile blasts$/i.test(String(f.name).trim()));
+  return {
+    list, auto, els, att, versatile, junc: junctionsOf(rec, els),
+    infusions: ["Weapon Infusion", "Two-Element Infusion", "Chain Infusion"].filter(has),
+    atk: base.classDC - 10 + att + pen.total, penNote: pen.total ? condDescribe(pen.parts) : "", dc: c.classDC,
+  };
+}
+
+/** Узел навыка: пока аура активна, +1/+2/+3 статуса к навыку */
+function kinAdjust(c, rec) {
+  if (!c || !rec?.st?.aura || !isKineticist(c)) return c;
+  const j = rec.st.junc || {};
+  const bonus = skillJunctionBonus(c.level);
+  const add = new Set(Object.entries(j).filter(([, kinds]) => kinds.includes("skill")).map(([el]) => JUNCTIONS[el]?.skill?.[0]).filter(Boolean));
+  if (!add.size) return c;
+  const notes = { ...c.notes };
+  const skills = c.skills.map((s) => {
+    if (!add.has(s.key)) return s;
+    notes[s.label] = [notes[s.label], `+${bonus} узел навыка`].filter(Boolean).join(", ");
+    return { ...s, value: s.value + bonus };
+  });
+  return { ...c, skills, notes };
+}
+
+/** Всё, что нужно для стихийного выстрела с учётом узлов и наполнений */
+function blastCalc(rec, c, k) {
+  const b = { el: k.els[0], type: null, melee: false, two: false, inf: null, ...ui.blast?.[rec.id] };
+  if (!k.els.includes(b.el)) b.el = k.els[0];
+  const E = ELEMENTS[b.el];
+  if (!E) return null;
+  if (!k.infusions.includes({ weapon: "Weapon Infusion", two: "Two-Element Infusion", chain: "Chain Infusion" }[b.inf])) b.inf = null;
+  const typesOf = (el) => [...ELEMENTS[el].types, ...(k.versatile ? [VERSATILE_BLASTS[el]] : [])];
+  let types = typesOf(b.el);
+  let die = E.die;
+  let range = E.range;
+  const el2 = b.inf === "two" ? (k.els.includes(b.el2) && b.el2 !== b.el ? b.el2 : k.els.find((e) => e !== b.el)) : null;
+  if (el2) { die = Math.max(die, ELEMENTS[el2].die); range = Math.max(range, ELEMENTS[el2].range); }
+  if (b.inf === "weapon") types = [...new Set([...types, "bludgeoning", "piercing", "slashing"])];
+  if (!types.includes(b.type)) b.type = types[0];
+  const types2 = el2 ? typesOf(el2) : [];
+  const type2 = el2 ? (types2.includes(b.type2) ? b.type2 : types2[0]) : null;
+  const dice = blastDice(c.level);
+  const notes = [];
+  let bonus = 0;
+  // Узел импульса огня: 2 действия → кость огня на шаг больше
+  let dieStr = `d${die}`;
+  if (b.two && (b.el === "fire" || el2 === "fire") && hasJunction(k.junc, "fire", "impulse") && (b.type === "fire" || type2 === "fire")) {
+    dieStr = dieUp("1" + dieStr).slice(1);
+    notes.push(`узел огня: ${dieStr}`);
+  }
+  const str = c.abil.str;
+  const strPen = penalties(rec.st.conds, { kind: "damage", ability: "str" }).total;
+  // Наполнение оружием
+  let map = [0, -5, -10];
+  let atkMod = 0;
+  const wt = b.wt || "agile", wr = b.wr || "volley";
+  if (b.inf === "weapon") {
+    if (b.melee) {
+      if (wt === "agile") map = [0, -4, -8];
+      if ((wt === "backswing" || wt === "sweep") && b.sit) { atkMod += 1; notes.push(`+1 ${wt === "sweep" ? "размашистое" : "замах"}`); }
+      if (wt === "reach") notes.push("досягаемость");
+    } else {
+      range = wr === "volley" ? 100 : wr === "propulsive" ? 50 : 20;
+      if (wr === "volley" && b.sit) { atkMod -= 2; notes.push("−2 залповое"); }
+    }
+  }
+  if (b.melee) { bonus += str + strPen; notes.push(`Сила ${fmtMod(str)}`); }
+  else if (b.inf === "weapon" && wr === "thrown") { bonus += str + strPen; notes.push(`метательное: Сила ${fmtMod(str)}`); }
+  else if (b.inf === "weapon" && wr === "propulsive") {
+    const p = str < 0 ? str : Math.floor(str / 2);
+    if (p) { bonus += p; notes.push(`толкающее ${fmtMod(p)}`); }
+  }
+  if (b.two) { bonus += c.abil.con; notes.push(`2 действия: Телосложение ${fmtMod(c.abil.con)}`); }
+  const lastKey = rec.id + ":blast";
+  const last = ui.lastAtk?.[lastKey] || 0;
+  if (b.inf === "weapon" && b.melee && wt === "forceful" && last) { const f = dice * Math.min(last, 2); bonus += f; notes.push(`мощное +${f}`); }
+  const formula = `${dice}${dieStr}${bonus ? (bonus > 0 ? "+" : "") + bonus : ""}`;
+  const elName = el2 ? `${E.ru}+${ELEMENTS[el2].ru}` : E.ru;
+  const label = `Стихийный выстрел (${elName}${b.melee ? ", ближний" : ""})`;
+  const typeText = el2 && type2 !== b.type ? `${dmgRu(b.type)} / ${dmgRu(type2)}` : dmgRu(b.type);
+  if (el2 && type2 !== b.type) notes.push(`половина — ${dmgRu(b.type)}, половина — ${dmgRu(type2)}`);
+  if (b.inf === "chain") notes.push("цепь: при попадании — новый дальний выстрел от цели по другому существу (до 5), урон тот же");
+  // Узел критического выстрела
+  const critNotes = [];
+  for (const el of [b.el, el2].filter(Boolean)) {
+    if (!hasJunction(k.junc, el, "critical")) continue;
+    critNotes.push(`узел (${ELEMENTS[el].ru}): ` + JUNCTIONS[el].critical
+      .replace("{att}", k.att ? ` +${k.att}` : "")
+      .replace("{splash}", String(2 * dice)));
+  }
+  // Узел импульса для выстрела в 2 действия (кроме огня — он уже в кости)
+  const juncNotes = b.two
+    ? [b.el, el2].filter((el) => el && el !== "fire" && hasJunction(k.junc, el, "impulse")).map((el) => `узел (${ELEMENTS[el].ru}): ${JUNCTIONS[el].impulse}`)
+    : [];
+  return { b, E, el2, types, types2, type2, range, map, atkMod, formula, label, typeText, notes, critNotes, juncNotes, lastKey, last, wt, wr, dice };
 }
 
 function renderKin(c, rec) {
@@ -808,47 +904,72 @@ function renderKin(c, rec) {
   const rid = esc(rec.id);
   const can = canEditConds(rec);
   const aura = !!rec.st.aura;
-  const b = { el: k.els[0], type: null, melee: false, two: false, ...ui.blast?.[rec.id] };
-  if (!k.els.includes(b.el)) b.el = k.els[0];
-  const E = ELEMENTS[b.el];
-  if (E && !E.types.includes(b.type)) b.type = E.types[0];
   const elChips = Object.entries(ELEMENTS).map(([key, e]) =>
     `<button class="chip ${k.els.includes(key) ? "on" : ""}" data-kin-el="${key}" data-rec="${rid}" ${can ? "" : "disabled"}>${e.ru}</button>`).join("");
+  // узлы врат
+  const juncRows = k.els.map((el) => `<div class="junc-row"><span class="junc-el">${ELEMENTS[el].ru}</span>${JUNCTION_KINDS.map(([kind, l]) =>
+    `<button class="chip ${hasJunction(k.junc, el, kind) ? "on" : ""}" data-junc="${el}|${kind}" data-rec="${rid}" ${can ? "" : "disabled"}
+      title="${esc(kind === "resist" ? "Сопротивление " + JUNCTIONS[el].resist.join(", ") + " = уровню, пока аура активна" : kind === "skill" ? `Обучен ${skillLabel(JUNCTIONS[el].skill[0])}, черта ${JUNCTIONS[el].skill[1]}; +${skillJunctionBonus(c.level)} статуса, пока аура активна` : JUNCTIONS[el][kind])}">${l}</button>`).join("")}</div>`).join("");
+  const active = [];
+  for (const [el, kinds] of Object.entries(k.junc)) {
+    if (!ELEMENTS[el]) continue;
+    if (kinds.includes("aura")) active.push(`${ELEMENTS[el].ru}, аура: ${JUNCTIONS[el].aura}`);
+    if (kinds.includes("resist")) active.push(`${ELEMENTS[el].ru}: сопротивление ${JUNCTIONS[el].resist.join(", ")} ${c.level}${c.level >= 17 ? " (иммунитет к эффектам с этими признаками)" : ""}`);
+    if (kinds.includes("skill")) active.push(`${ELEMENTS[el].ru}: +${skillJunctionBonus(c.level)} статуса к ${skillLabel(JUNCTIONS[el].skill[0])} (учтено в навыках)`);
+  }
   const head = `<div class="card">
     <div class="title-row"><b>Кинетическая аура</b>
       <button class="mini ${aura ? "on" : ""}" data-action="kin-aura" data-rec="${rid}" ${can ? "" : "disabled"}
         title="«Направить стихии» включает ауру; перегрузка, потеря сознания или «Отпустить» — выключают">${aura ? "● активна" : "○ неактивна — Направить стихии"}</button></div>
     <div class="pills"><span class="pill" title="Телосложение + владение КС класса${k.att ? ` + ${k.att} аттенюатор врат` : ""}">Атака импульсом ${fmtMod(k.atk)}</span>
       <span class="pill">КС импульсов ${k.dc}</span>${k.att ? `<span class="pill">аттенюатор +${k.att}</span>` : ""}</div>
+    ${aura && active.length ? `<ul class="junc-active">${active.map((a) => `<li>${esc(a)}</li>`).join("")}</ul>` : ""}
     <div class="chips">${elChips}${rec.st.kinEl?.length && can ? `<button class="mini" data-action="kin-el-reset" data-rec="${rid}" title="Определить по билду">↺</button>` : ""}</div>
     <div class="muted small">${rec.st.kinEl?.length ? "Стихии заданы вручную." : k.auto.length ? "Стихии определены по билду — нажмите, чтобы поправить." : "Не удалось определить стихии по билду — отметьте их."}</div>
+    ${k.els.length ? `<details class="junc" ${ui.juncOpen ? "open" : ""}><summary class="small">Узлы врат${rec.st.junc ? "" : " (по умолчанию: узел импульса у одиночных врат)"}</summary>${juncRows}
+      <div class="muted small">Отметьте узлы, выбранные на 1, 5, 9, 13, 17 ур. Наведите — увидите правило.</div></details>` : ""}
   </div>`;
+  const bc = blastCalc(rec, c, k);
   let blast = "";
-  if (E) {
-    const dice = blastDice(c.level);
-    let bonus = 0;
-    const notes = [];
-    if (b.melee) {
-      const dp = penalties(rec.st.conds, { kind: "damage", ability: "str" }).total;
-      bonus += c.abil.str + dp;
-      notes.push(`Сила ${fmtMod(c.abil.str)}`);
+  if (bc) {
+    const { b } = bc;
+    const opt = (o, v, label, on, title = "") => `<button class="chip ${on ? "on" : ""}" data-blast="${rid}|${o}|${v}" ${title ? `title="${esc(title)}"` : ""}>${label}</button>`;
+    const infChips = k.infusions.length
+      ? `<div class="chips"><span class="muted small">Наполнение:</span>${opt("inf", "", "нет", !b.inf)}${
+        k.infusions.map((n) => { const v = { "Weapon Infusion": "weapon", "Two-Element Infusion": "two", "Chain Infusion": "chain" }[n];
+          return opt("inf", v, { weapon: "оружием", two: "двух стихий", chain: "цепью" }[v], b.inf === v, INFUSION_DESC[v]); }).join("")}</div>`
+      : "";
+    let infOpts = "";
+    if (b.inf === "weapon") {
+      infOpts = b.melee
+        ? `<div class="chips">${[["agile", "ловкое"], ["backswing", "замах"], ["forceful", "мощное"], ["reach", "досягаемость"], ["sweep", "размашистое"]]
+            .map(([v, l]) => opt("wt", v, l, bc.wt === v, TRAITS[v]?.desc)).join("")}
+            ${bc.wt === "backswing" || bc.wt === "sweep" ? opt("sit", b.sit ? "0" : "1", bc.wt === "sweep" ? "другая цель (+1)" : "после промаха (+1)", b.sit) : ""}</div>`
+        : `<div class="chips">${[["volley", "100 фт, залповое 30"], ["propulsive", "50 фт, толкающее"], ["thrown", "20 фт, метательное"]]
+            .map(([v, l]) => opt("wr", v, l, bc.wr === v)).join("")}
+            ${bc.wr === "volley" ? opt("sit", b.sit ? "0" : "1", "ближе 30 фт (−2)", b.sit) : ""}</div>`;
     }
-    if (b.two) { bonus += c.abil.con; notes.push(`2 действия: Телосложение ${fmtMod(c.abil.con)}`); }
-    const formula = `${dice}d${E.die}${bonus ? (bonus > 0 ? "+" : "") + bonus : ""}`;
-    const opt = (o, v, label, on) => `<button class="chip ${on ? "on" : ""}" data-blast="${rid}|${o}|${v}">${label}</button>`;
-    const label = `Стихийный выстрел (${E.ru}${b.melee ? ", ближний" : ""})`;
+    if (bc.el2) infOpts += `<div class="chips"><span class="muted small">Вторая стихия:</span>${k.els.filter((e) => e !== b.el).map((e) => opt("el2", e, ELEMENTS[e].ru, e === bc.el2)).join("")}
+      ${bc.types2.map((t) => opt("type2", t, dmgRu(t), t === bc.type2)).join("")}</div>`;
+    const knote = esc(bc.notes.join(", "));
+    const critNote = esc([...bc.notes, ...bc.critNotes].join("; "));
     blast = `<div class="card weapon"><div class="wname">Стихийный выстрел <span class="muted">${b.two ? "◆◆" : "◆"}</span></div>
       <div class="chips">${k.els.map((e) => opt("el", e, ELEMENTS[e].ru, e === b.el)).join("")}</div>
-      <div class="chips">${E.types.map((t) => opt("type", t, dmgRu(t), t === b.type)).join("")}
-        ${opt("melee", "0", `Дальний (${E.range} фт)`, !b.melee)}${opt("melee", "1", "Ближний", b.melee)}
+      <div class="chips">${bc.types.map((t) => opt("type", t, dmgRu(t), t === b.type)).join("")}
+        ${opt("melee", "0", `Дальний (${bc.range} фт)`, !b.melee)}${opt("melee", "1", "Ближний", b.melee)}
         ${opt("two", "0", "1 действие", !b.two)}${opt("two", "1", "2 действия", b.two)}</div>
+      ${infChips}${infOpts}
       <div class="wrow">
-        ${[0, -5, -10].map((p, n) => `<button data-roll="${esc(label)}: атака${n ? ` (${n + 1}-я)` : ""}" data-mod="${k.atk + p}"
-          ${k.penNote ? `data-xnote="${esc(k.penNote)}"` : ""}>${fmtMod(k.atk + p)}</button>`).join("")}
-        <button class="dmg" data-kroll="${esc(formula)}" data-kname="${esc(label)}" data-ktype="${esc(b.type)}" data-knote="${esc(notes.join(", "))}">${esc(formula)} ${esc(dmgRu(b.type))}</button>
-        <button class="dmg crit" data-kroll="${esc(formula)}" data-kname="${esc(label)}" data-ktype="${esc(b.type)}" data-knote="${esc(notes.join(", "))}" data-crit="1" title="Критическое попадание">×2</button>
+        ${bc.map.map((p, n) => `<button data-roll="${esc(bc.label)}: атака${n ? ` (${n + 1}-я)` : ""}" data-mod="${k.atk + p + bc.atkMod}"
+          data-atk="${esc(bc.lastKey)}|${n}" class="${bc.wt === "forceful" && b.inf === "weapon" && b.melee && n === bc.last ? "last" : ""}"
+          ${k.penNote ? `data-xnote="${esc(k.penNote)}"` : ""}>${fmtMod(k.atk + p + bc.atkMod)}</button>`).join("")}
+        <button class="dmg" data-kroll="${esc(bc.formula)}" data-kname="${esc(bc.label)}" data-ktype="${esc(b.type)}" data-ktype-ru="${esc(bc.typeText)}" data-knote="${knote}">${esc(bc.formula)} ${esc(bc.typeText)}</button>
+        <button class="dmg crit" data-kroll="${esc(bc.formula)}" data-kname="${esc(bc.label)}" data-ktype="${esc(b.type)}" data-ktype-ru="${esc(bc.typeText)}" data-knote="${critNote}" data-crit="1" title="Критическое попадание">×2</button>
       </div>
-      <div class="muted small">${dice}d${E.die} (растёт на 5, 9, 13, 17 ур.)${notes.length ? " · " + esc(notes.join(", ")) : ""}${aura ? "" : " · ⚠ аура неактивна: сначала «Направить стихии» (можно с выстрелом в 1 действие)"}</div>
+      <div class="muted small">${bc.dice}d (растёт на 5, 9, 13, 17 ур.)${bc.notes.length ? " · " + esc(bc.notes.join(", ")) : ""}${aura ? "" : " · ⚠ аура неактивна: сначала «Направить стихии» (можно с выстрелом в 1 действие)"}</div>
+      ${bc.critNotes.length ? `<div class="muted small">При крите: ${esc(bc.critNotes.join("; "))}</div>` : ""}
+      ${bc.juncNotes.length ? `<div class="muted small">${esc(bc.juncNotes.join("; "))}</div>` : ""}
+      ${b.two ? juncButtons(rec, c, k, [b.el, bc.el2]) : ""}
     </div>`;
   }
   if (!impulseTable) return head + blast + `<p class="muted">Загружаю импульсы…</p>`;
@@ -856,6 +977,19 @@ function renderKin(c, rec) {
     || `<p class="muted">Импульсы в билде не найдены.</p>`;
   return head + blast + `<div class="wname" style="margin:8px 2px">Импульсы</div>` + imps +
     `<p class="muted small">Описания — из открытых данных системы PF2e для Foundry VTT (на английском); урон уже посчитан для ${c.level} уровня.</p>`;
+}
+
+const INFUSION_DESC = {
+  weapon: "Weapon Infusion: тип урона можно сменить на дробящий/колющий/рубящий. Ближний — признак на выбор: ловкое, замах, мощное, досягаемость, размашистое. Дальний — 100 фт и залповое 30, 50 фт и толкающее, или 20 фт и метательное.",
+  two: "Two-Element Infusion: две стихии сразу — лучшие кость и дальность; половина урона одного типа, половина — другого.",
+  chain: "Chain Infusion: при попадании — новый дальний выстрел от цели по другому существу в пределах дальности (всего до 5, штраф за множественные атаки действует), урон бросается один раз.",
+};
+
+/** Кнопки узлов импульса, которые меняют состояние персонажа (дерево — временные ОЗ) */
+function juncButtons(rec, c, k, els) {
+  if (!canEditConds(rec)) return "";
+  if (!els.includes("wood") || !hasJunction(k.junc, "wood", "impulse")) return "";
+  return `<div class="row-actions"><button class="mini" data-action="kin-wood-temp" data-rec="${esc(rec.id)}" title="Узел импульса дерева">🌿 Временные ОЗ ${c.level}</button></div>`;
 }
 
 function renderImpulseText(d, imp, c, k) {
@@ -868,6 +1002,8 @@ function renderImpulseText(d, imp, c, k) {
         const [expr, type = "untyped"] = p.split("#");
         let f;
         try { f = evalFormula(expr, c.level); } catch { return esc(expr); }
+        // Узел импульса огня: импульс огня в 2+ действия — кость урона огнём на шаг больше
+        if (/fire/.test(type) && imp.e?.includes("fire") && typeof imp.a === "number" && imp.a >= 2 && hasJunction(k.junc, "fire", "impulse")) f = dieUp(f);
         return `<button class="mini dmgtok" data-kroll="${esc(f)}" data-kname="${esc(imp.name)}" data-ktype="${esc(type)}">🎲 ${esc(f)} ${esc(dmgRu(type))}</button>`;
       }).join(" + ");
     }
@@ -893,6 +1029,9 @@ function renderImpulse(imp, c, rec, k) {
     ? `<button class="mini" data-overflow="${esc(imp.name)}" data-rec="${esc(rec.id)}" title="Отметить использование: аура гаснет">Использовать (аура гаснет)</button>`
     : "";
   const open = ui.kinOpen?.[imp.name];
+  const jn = typeof imp.a === "number" && imp.a >= 2
+    ? imp.e.filter((el) => hasJunction(k.junc, el, "impulse")).map((el) => `узел (${ELEMENTS[el].ru}): ${JUNCTIONS[el].impulse}`)
+    : [];
   // Кратко, пока описание свёрнуто: все броски урона и спасброски из текста
   const quick = (imp.d.match(/\{\{[DC]:[^}]*\}\}/g) || []).map((t) => renderImpulseText(t, imp, c, k)).join(" ");
   return `<div class="card impulse">
@@ -902,6 +1041,7 @@ function renderImpulse(imp, c, rec, k) {
     ${attack}
     ${open ? "" : quick ? `<div class="imp-quick">${quick}</div>` : ""}
     <div class="imp-text ${open ? "open" : ""}">${renderImpulseText(imp.d, imp, c, k)}</div>
+    ${jn.length ? `<div class="muted small">${esc(jn.join("; "))}</div>${juncButtons(rec, c, k, imp.e)}` : ""}
     <div class="row-actions"><button class="mini" data-kin-open="${esc(imp.name)}">${open ? "Свернуть" : "Подробнее"}</button>${over}</div>
   </div>`;
 }
@@ -1968,12 +2108,24 @@ app.addEventListener("click", (ev) => {
   if (d.dmg !== undefined) return rollWeaponDamage(Number(d.dmg), !!d.crit);
   if (d.kroll) {
     const notes = d.knote ? [d.knote] : [];
-    return rollDamage(d.kname, d.kroll, [], !!d.crit, { type: dmgRu(d.ktype), notes });
+    return rollDamage(d.kname, d.kroll, [], !!d.crit, { type: d.ktypeRu || dmgRu(d.ktype), notes });
+  }
+  if (d.junc) {
+    const [el, kind] = d.junc.split("|");
+    const rec = roster[d.rec];
+    const c = rec && charOf(rec);
+    if (!c) return;
+    const cur = structuredClone(kinInfo(rec, c).junc);
+    const list = cur[el] || [];
+    cur[el] = list.includes(kind) ? list.filter((x) => x !== kind) : [...list, kind];
+    if (!cur[el].length) delete cur[el];
+    ui.juncOpen = true;
+    return updateRec(d.rec, (s) => { s.junc = cur; }, `Узлы врат: ${Object.entries(cur).map(([e, ks]) => `${ELEMENTS[e].ru} — ${ks.map((x) => JUNCTION_KINDS.find((j) => j[0] === x)[1]).join(", ")}`).join("; ") || "нет"}`);
   }
   if (d.blast) {
     const [rid, o, v] = d.blast.split("|");
     const cur = ui.blast?.[rid] || {};
-    ui.blast = { ...ui.blast, [rid]: { ...cur, [o]: o === "melee" || o === "two" ? v === "1" : v } };
+    ui.blast = { ...ui.blast, [rid]: { ...cur, [o]: ["melee", "two", "sit"].includes(o) ? v === "1" : v || null } };
     return render();
   }
   if (d.kinEl) {
@@ -2078,6 +2230,12 @@ app.addEventListener("click", (ev) => {
       const on = !rec.st.aura;
       updateRec(d.rec, (s) => { s.aura = on; }, on ? "Направить стихии: аура активна" : "Кинетическая аура погашена");
       return sendRollFor(rec, on ? `${rec.name}: Направить стихии — кинетическая аура активна` : `${rec.name}: кинетическая аура погашена`);
+    }
+    case "kin-wood-temp": {
+      const rec = roster[d.rec];
+      const n = rec.level;
+      updateRec(d.rec, (s) => { s.temp = Math.max(s.temp || 0, n); }, `Узел дерева: временные ОЗ ${n}`);
+      return sendRollFor(rec, `${rec.name}: узел дерева — ${n} временных ОЗ до начала следующего хода`);
     }
     case "kin-el-reset": return updateRec(d.rec, (s) => { delete s.kinEl; }, "Стихии кинетика: по билду");
     case "wt-save": case "wt-reset": {
