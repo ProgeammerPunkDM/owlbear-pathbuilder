@@ -17,9 +17,21 @@ async function req(path, { method = "GET", body, prefer } = {}, c = cfg) {
   const res = await fetch(`${c.url}/rest/v1/${path}`, { method, headers, body: body && JSON.stringify(body) });
   if (!res.ok) {
     const txt = await res.text().catch(() => "");
-    throw new Error(`база ответила ${res.status}: ${txt.slice(0, 200)}`);
+    let msg = txt.slice(0, 200);
+    try { msg = JSON.parse(txt).message || msg; } catch {}
+    if (res.status === 404 && path.startsWith("rpc/")) {
+      msg = "в базе нет функций удаления — запустите обновлённый supabase.sql в SQL Editor";
+    }
+    const err = new Error(`база ответила ${res.status}: ${msg}`);
+    err.status = res.status;
+    throw err;
   }
-  return method === "GET" ? res.json() : null;
+  if (method === "GET") return res.json();
+  if (path.startsWith("rpc/")) {
+    const txt = await res.text();
+    return txt ? JSON.parse(txt) : null;
+  }
+  return null;
 }
 const eq = (v) => "eq." + encodeURIComponent(v);
 const UPSERT = "resolution=merge-duplicates,return=minimal";
@@ -79,3 +91,13 @@ export async function exportCloud() {
   ]);
   return { format: "pf2e-pathbuilder-campaign", campaign: cfg.campaign, exported: new Date().toISOString(), characters, versions, events };
 }
+
+// ---- удаление (только ГМ, по паролю; функции из supabase.sql) ----
+const rpc = (fn, args) => req(`rpc/${fn}`, { method: "POST", body: args });
+export const adminStatus = () => rpc("pf2_admin_status", {});
+export const adminVerify = (pass) => rpc("pf2_verify", { admin_password: pass });
+export const adminSetPassword = (next, old) => rpc("pf2_set_admin_password", { new_password: next, old_password: old ?? null });
+export const deleteCharCloud = (pass, id) =>
+  rpc("pf2_delete_character", { admin_password: pass, p_campaign: cfg.campaign, p_id: id });
+export const clearHistoryCloud = (pass, { charId = null, session = null, kind = null } = {}) =>
+  rpc("pf2_clear_history", { admin_password: pass, p_campaign: cfg.campaign, p_char_id: charId, p_session: session, p_kind: kind });

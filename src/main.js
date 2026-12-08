@@ -6,7 +6,7 @@ import {
 import { diffBuilds } from "./diff.js";
 import {
   configure, cloudOn, campaign, testCloud, saveRecCloud, saveBuildCloud, addVersionCloud, addEventCloud,
-  listEventsCloud, listCharsCloud, getBuildCloud, exportCloud,
+  listEventsCloud, listCharsCloud, getBuildCloud, exportCloud, adminStatus, adminVerify, adminSetPassword, deleteCharCloud, clearHistoryCloud,
 } from "./cloud.js";
 import { rollDie, rollFormula, leadingFormula, fmtMod } from "./dice.js";
 import {
@@ -284,30 +284,171 @@ function migrateLegacy(id) {
   localStorage.setItem(OLD_STORE_KEY, JSON.stringify(all));
 }
 
+function removeFromRoom(id, dropLocal) {
+  delete roster[id];
+  if (dropLocal) removeBuild(id);
+  setMeta({ [CHAR_PREFIX + id]: undefined, [STATS_PREFIX + id]: undefined });
+  render();
+}
+
 function deleteChar(id) {
   const rec = roster[id];
-  askConfirm(
-    `Убрать «${rec?.name}» из комнаты?${cloudOn() ? " В облачной базе персонаж и история останутся — его можно вернуть из библиотеки." : " Прогресс будет потерян."}`,
-    "Убрать", () => {
-      delete roster[id];
-      if (!cloudOn()) removeBuild(id);
-      setMeta({ [CHAR_PREFIX + id]: undefined });
-      render();
-    }
+  if (!cloudOn()) {
+    return askConfirm(`Удалить «${rec?.name}» из комнаты? Прогресс будет потерян.`, "Удалить", () => removeFromRoom(id, true));
+  }
+  const choices = [{ label: "Убрать из комнаты", fn: () => removeFromRoom(id, false), kind: "primary" }];
+  if (isGM()) choices.push({ label: "Удалить навсегда", kind: "danger", fn: () => deleteForever(id, rec?.name) });
+  askChoice(
+    `Что сделать с «${rec?.name}»? «Убрать из комнаты» — персонаж останется в базе, его можно вернуть из библиотеки.` +
+      (isGM() ? " «Удалить навсегда» — стереть из базы персонажа, все его версии и всю историю." : ""),
+    choices
   );
 }
 
+// ---------- пароль ГМ и удаление из базы ----------
+const ADMIN_KEY = `${NS}/admin-pass`;
+const adminPass = () => localStorage.getItem(ADMIN_KEY);
+
+function needAdmin() {
+  if (adminPass()) return false;
+  ui.tab = "chars";
+  ui.adminMsg = "Для удаления из базы сначала укажите пароль ГМ (раздел «Пароль ГМ» ниже).";
+  render();
+  return true;
+}
+
+function deleteForever(id, name) {
+  if (needAdmin()) return;
+  askChoice(`Точно удалить «${name}» навсегда? Это нельзя отменить.`, [
+    { label: "Да, удалить навсегда", kind: "danger", fn: async () => {
+      try {
+        await deleteCharCloud(adminPass(), id);
+        if (roster[id]) removeFromRoom(id, true);
+        else removeBuild(id);
+        if (ui.library?.items) ui.library.items = ui.library.items.filter((r) => r.id !== id);
+        notify(`«${name}» удалён из базы`, "SUCCESS");
+        render();
+      } catch (err) {
+        adminError(err);
+      }
+    } },
+  ]);
+}
+
+function adminError(err) {
+  if (/пароль/i.test(err.message)) {
+    localStorage.removeItem(ADMIN_KEY);
+    ui.adminMsg = "Пароль ГМ не подошёл — введите его заново.";
+    ui.tab = "chars";
+    render();
+  }
+  notify(err.message, "ERROR");
+}
+
+async function loadAdminStatus() {
+  ui.admin = { loading: true };
+  try {
+    ui.admin = { set: await adminStatus() };
+  } catch (err) {
+    ui.admin = { error: err.message };
+  }
+  render();
+}
+
+async function saveAdminPass() {
+  const pass = document.getElementById("adminPass").value;
+  if (!pass) return;
+  try {
+    if (ui.admin?.set) {
+      if (!(await adminVerify(pass))) throw new Error("Неверный пароль ГМ");
+      ui.adminMsg = "Пароль принят и запомнен в этом браузере.";
+    } else {
+      await adminSetPassword(pass, null);
+      ui.admin = { set: true };
+      ui.adminMsg = "Пароль ГМ задан и запомнен в этом браузере. Запишите его где-нибудь.";
+    }
+    localStorage.setItem(ADMIN_KEY, pass);
+  } catch (err) {
+    ui.adminMsg = err.message.replace(/^база ответила \d+: /, "");
+  }
+  render();
+}
+
+function renderAdmin() {
+  if (!cloudOn()) return "";
+  if (!ui.admin) loadAdminStatus();
+  const a = ui.admin || { loading: true };
+  const remembered = !!adminPass();
+  let body;
+  if (a.loading) body = `<p class="muted small">Проверяю…</p>`;
+  else if (a.error) body = `<div class="status">${esc(a.error)}</div>`;
+  else if (remembered) body = `<div class="small"><span class="ok">● пароль запомнен</span> — удаление из базы доступно.</div>
+      <button class="mini" data-action="admin-forget">Забыть пароль в этом браузере</button>`;
+  else body = `<div class="muted small">${a.set ? "Пароль уже задан. Введите его, чтобы удалять из этого браузера."
+      : "Пароль ещё не задан. Придумайте его (минимум 4 символа) — дальше удалять сможет только тот, кто его знает."}</div>
+      <div class="custom"><input id="adminPass" type="password" placeholder="Пароль ГМ"/>
+      <button data-action="admin-save">${a.set ? "Войти" : "Задать пароль"}</button></div>`;
+  return `<details class="card" ${ui.adminMsg ? "open" : ""}><summary class="wname">Пароль ГМ (удаление из базы)</summary>
+    ${body}${ui.adminMsg ? `<div class="status">${esc(ui.adminMsg)}</div>` : ""}</details>`;
+}
+
+// ---------- очистка истории ----------
+function clearHistory() {
+  if (needAdmin()) return;
+  const rec = activeRec();
+  const sessionVal = document.getElementById("clrSession").value || null;
+  const kind = document.getElementById("clrKind").value || null;
+  const all = document.getElementById("clrAll").checked;
+  const kindName = { roll: "броски", state: "записи прогресса", build: "записи об изменениях билда" }[kind] || "все записи";
+  const scope = `${sessionVal ? `сессии №${sessionVal}` : "всех сессий"}`;
+  const who = all ? "у ВСЕХ персонажей кампании" : `у «${rec.name}»`;
+  askChoice(`Удалить ${kindName} ${scope} ${who}? Это нельзя отменить.`, [
+    { label: "Удалить", kind: "danger", fn: async () => {
+      try {
+        const n = await clearHistoryCloud(adminPass(), { charId: all ? null : rec.id, session: sessionVal, kind });
+        // счётчики удачи текущей сессии тоже обнуляем, если чистили её броски
+        if ((!kind || kind === "roll") && (!sessionVal || Number(sessionVal) === session.n)) {
+          const ids = all ? Object.keys(stats) : [rec.id];
+          setMeta(Object.fromEntries(ids.map((id) => [STATS_PREFIX + id, undefined])));
+        }
+        notify(`Удалено записей: ${n ?? 0}`, "SUCCESS");
+        loadHistory(rec, true);
+      } catch (err) {
+        adminError(err);
+      }
+    } },
+  ]);
+}
+
+function renderClear(items) {
+  if (!isGM()) return "";
+  const sessions = [...new Set(items.map((e) => e.session).filter(Boolean))].sort((a, b) => Number(b) - Number(a));
+  return `<details class="card"><summary class="wname">Очистить историю</summary>
+    <div class="custom">
+      <select id="clrSession"><option value="">Все сессии</option>${sessions.map((x) => `<option value="${esc(x)}">Сессия №${esc(x)}</option>`).join("")}</select>
+      <select id="clrKind"><option value="">Все записи</option><option value="roll">Только броски</option>
+        <option value="state">Только прогресс</option><option value="build">Только билд</option></select>
+    </div>
+    <label class="toggle small"><input type="checkbox" id="clrAll"/> для всех персонажей кампании</label>
+    <button class="danger" data-action="hist-clear">Удалить записи</button>
+  </details>`;
+}
+
 // ---------- подтверждение внутри окна (системные окна в Owlbear могут быть заблокированы) ----------
-function askConfirm(text, yes, onYes, no = "Отмена", onNo = null) {
-  ui.ask = { text, yes, no, onYes, onNo };
+/** choices: [{ label, fn, kind: "primary" | "danger" }]; «Отмена» добавляется сама, если её нет */
+function askChoice(text, choices, cancel = "Отмена") {
+  ui.ask = { text, choices: cancel ? [...choices, { label: cancel }] : choices };
   render();
   document.querySelector(".content")?.scrollTo(0, 0);
+}
+function askConfirm(text, yes, onYes, no = "Отмена", onNo = null) {
+  askChoice(text, [{ label: yes, fn: onYes, kind: "primary" }, { label: no, fn: onNo }], null);
 }
 function renderAsk() {
   if (!ui.ask) return "";
   return `<div class="card ask"><div>${esc(ui.ask.text)}</div>
-    <div class="row-actions"><button class="primary" data-ask="yes">${esc(ui.ask.yes)}</button>
-    <button data-ask="no">${esc(ui.ask.no)}</button></div></div>`;
+    <div class="row-actions wrap">${ui.ask.choices
+      .map((c, i) => `<button class="${c.kind || ""}" data-ask="${i}">${esc(c.label)}</button>`).join("")}</div></div>`;
 }
 
 // ---------- отрисовка ----------
@@ -797,6 +938,7 @@ function renderHistory(rec) {
       : `<p class="muted">Записей нет.</p>`;
   }
   return `${h.items ? sessionSummary(h.items) : ""}
+    ${h.items ? renderClear(h.items) : ""}
     <div class="chips">${chips}<button class="mini" data-action="hist-reload" title="Обновить">⟳</button></div>
     ${list}`;
 }
@@ -909,7 +1051,8 @@ function renderGMSettings() {
       ${lib?.error ? `<div class="status">${esc(lib.error)}</div>` : ""}
       ${lib?.items ? (rows.length ? rows.map((r) => `<div class="feat"><span class="name">${esc(r.name)}</span>
           <span class="muted small">${esc(r.rec?.className || "")} ${r.rec?.level || ""}</span>
-          <button class="mini" data-lib-add="${esc(r.id)}">Добавить в комнату</button></div>`).join("")
+          <button class="mini" data-lib-add="${esc(r.id)}">Добавить в комнату</button>
+          <button class="mini" data-lib-del="${esc(r.id)}" title="Удалить из базы навсегда">🗑</button></div>`).join("")
         : `<span class="muted small">Все персонажи кампании уже в комнате.</span>`) : ""}
       </div>`;
   }
@@ -932,7 +1075,8 @@ function renderGMSettings() {
       </div>
       ${ui.cloudStatus ? `<div class="status">${esc(ui.cloudStatus)}</div>` : ""}
     </details>
-    ${libHtml}`;
+    ${libHtml}
+    ${renderAdmin()}`;
 }
 
 // ---------- события ----------
@@ -961,7 +1105,7 @@ app.addEventListener("click", (ev) => {
     const a = ui.ask;
     ui.ask = null;
     render();
-    return (d.ask === "yes" ? a?.onYes : a?.onNo)?.();
+    return a?.choices[Number(d.ask)]?.fn?.();
   }
   if (d.tab) { ui.tab = d.tab; return render(); }
   if (d.roll !== undefined && d.mod !== undefined) return rollCheck(d.roll, Number(d.mod));
@@ -993,6 +1137,7 @@ app.addEventListener("click", (ev) => {
   if (d.refresh) return importById(d.refresh);
   if (d.migrate) return migrateLegacy(d.migrate);
   if (d.libAdd) return addFromLibrary(d.libAdd);
+  if (d.libDel) return deleteForever(d.libDel, ui.library?.items?.find((r) => r.id === d.libDel)?.name || "персонаж");
   if (d.histFilter) { ui.histFilter = d.histFilter; return render(); }
   if (d.faSkillDel) {
     return updateState((s, r) => { delete r.fa.skills[d.faSkillDel]; },
@@ -1019,6 +1164,9 @@ app.addEventListener("click", (ev) => {
     }
     case "import-id": return importById(document.getElementById("pbId").value);
     case "hist-reload": return loadHistory(activeRec(), true);
+    case "hist-clear": return clearHistory();
+    case "admin-save": return saveAdminPass();
+    case "admin-forget": localStorage.removeItem(ADMIN_KEY); ui.adminMsg = ""; return render();
     case "fa-skill-add": {
       const key = document.getElementById("faSkill").value;
       const rank = Number(document.getElementById("faRank").value);

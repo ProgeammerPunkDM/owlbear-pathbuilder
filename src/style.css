@@ -128,3 +128,6 @@ label.small { display: flex; flex-direction: column; gap: 2px; }
 .switcher:hover { background: var(--chip); }
 .ask { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 14%, transparent); gap: 8px; }
 button.primary { background: var(--primary); color: var(--primary-contrast); border-color: var(--primary); font-weight: 600; }
+button.danger { background: #b3261e; color: #fff; border-color: #b3261e; font-weight: 600; }
+button.danger:hover:not(:disabled) { background: #d32f2f; }
+.row-actions.wrap { flex-wrap: wrap; }
