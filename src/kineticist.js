@@ -25,7 +25,13 @@ export const TRAIT_RU = {
   attack: "атака", light: "свет", visual: "визуальный", sonic: "звук", incapacitation: "недееспособность",
   emotion: "эмоция", fear: "страх", mental: "ментальный", vitality: "жизненная сила", void: "пустота",
   electricity: "электричество", cold: "холод", acid: "кислота", poison: "яд", plant: "растение",
-  teleportation: "телепортация", detection: "обнаружение", force: "сила", extradimensional: "внепространственный",
+  teleportation: "телепортация",
+  fire: "огонь", air: "воздух", earth: "земля", water: "вода", metal: "металл", wood: "дерево", cantrip: "чары",
+  consumable: "расходуемое", magical: "магическое", potion: "зелье", elixir: "эликсир", alchemical: "алхимическое",
+  flourish: "росчерк", press: "нажим", open: "открывающее", move: "перемещение", focus: "фокус", general: "общая",
+  skill: "навык", fortune: "удача", misfortune: "неудача", divine: "божественное", arcane: "арканное", occult: "оккультное",
+  primal: "природное", invested: "вкладываемое", scroll: "свиток", talisman: "талисман", bomb: "бомба", splash: "брызги",
+  dedication: "посвящение", archetype: "архетип", reaction: "реакция", uncommon: "необычное", rare: "редкое", detection: "обнаружение", force: "сила", extradimensional: "внепространственный",
 };
 
 export const isKineticist = (c) => /kineticist/i.test(c?.className || "");
@@ -68,8 +74,13 @@ export function detectElements(c, impulses) {
 }
 
 /** Вычисляет формулу урона Foundry ("(floor((@actor.level -1)/2)+1)d6") для уровня L → "3d6" */
-export function evalFormula(expr, L) {
-  let s = String(expr).replace(/@(actor|item)\.level/g, String(L)).replace(/\s+/g, "");
+export function evalFormula(expr, L, ctx = {}) {
+  let s = String(expr)
+    .replace(/@actor\.level/g, String(L))
+    .replace(/@item\.(rank|level)/g, String(ctx.rank ?? ctx.itemLevel ?? L))
+    .replace(/@actor\.(?:system\.)?abilities\.(\w+)\.mod/g, (_, a) => String(ctx.abil?.[a] ?? 0))
+    .replace(/\s+/g, "");
+  if (/@/.test(s)) throw new Error("ref");
   const num = (x) => {
     if (!/^[\d+\-*/.]+$/.test(x)) throw new Error("bad");
     return Function(`"use strict";return (${x});`)();

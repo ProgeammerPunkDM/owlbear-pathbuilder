@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Справочник для расширения: описания черт, заклинаний, предметов, особенностей классов и действий
+из открытого набора данных системы PF2e для Foundry VTT (https://github.com/foundryvtt/pf2e, содержимое Paizo по ORC/OGL).
+
+Запуск: python3 scripts/build_ref.py /путь/к/foundryvtt/pf2e
+Результат: public/ref/<ключ>.json — шарды по первым двум буквам названия (грузятся по требованию)
+и public/ref/index.json — версия.
+"""
+import glob, json, os, re, sys, collections
+
+SRC = sys.argv[1] if len(sys.argv) > 1 else "/home/user/foundryvtt/pf2e"
+OUT = os.path.join(os.path.dirname(__file__), "..", "public", "ref")
+PACKS = {
+    "feats": "feat", "spells": "spell", "equipment": "item", "class-features": "feature", "actions": "action",
+    "heritages": "heritage", "backgrounds": "background", "ancestry-features": "feature", "conditions": "condition",
+    "deities": "deity",
+}
+
+def find_close(s, i):
+    depth = 0
+    for j in range(i, len(s)):
+        if s[j] == "[": depth += 1
+        elif s[j] == "]":
+            depth -= 1
+            if depth == 0: return j
+    return -1
+
+INLINE = re.compile(r"@(Damage|Check|Template|UUID|Localize|Embed)\[")
+
+def inline(desc):
+    out = ""; i = 0
+    while True:
+        m = INLINE.search(desc, i)
+        if not m: out += desc[i:]; break
+        out += desc[i:m.start()]
+        b = m.end() - 1; e = find_close(desc, b)
+        if e < 0: out += desc[m.start():]; break
+        inner = desc[b + 1:e]; j = e + 1; label = None
+        if j < len(desc) and desc[j] == "{":
+            k = desc.find("}", j)
+            if k > 0: label = desc[j + 1:k]; j = k + 1
+        kind = m.group(1)
+        if kind == "Damage":
+            parts = []
+            for t in re.finditer(r"((?:[^\[\],]|\([^\[\]]*\))+?)\[([^\]]*)\]", inner):
+                expr = t.group(1).strip().lstrip(",").strip(); typ = t.group(2).split("|")[0]
+                parts.append(f"{expr}#{typ}")
+            out += "{{D:" + ";".join(parts or [inner]) + "}}"
+        elif kind == "Check":
+            f = inner.split("|"); typ = f[0]; basic = "basic" in f
+            dc = [x for x in f if x.startswith("dc:")]
+            out += "{{C:" + typ + (":basic" if basic else ":") + (":" + dc[0][3:] if dc else "") + "}}"
+        elif kind == "Template":
+            f = dict((x.split(":") + [""])[:2] for x in inner.split("|")[1:])
+            out += "{{T:" + inner.split("|")[0] + ":" + f.get("distance", "") + "}}"
+        elif kind == "UUID":
+            name = label or inner.split(".")[-1]
+            out += "{{R:" + name + "}}" if "Compendium.pf2e." in inner and "Effect:" not in name else name
+        else:
+            out += label or ""
+        i = j
+    return out
+
+def clean(html):
+    s = inline(html or "")
+    s = re.sub(r"<(li)[^>]*>", "• ", s)
+    s = re.sub(r"</p>\s*<p[^>]*>|<br\s*/?>|<hr\s*/?>|</li>|</h\d>|</tr>", "\n", s)
+    s = re.sub(r"<h\d[^>]*>", "\n", s)
+    s = re.sub(r"<td[^>]*>", " ", s)
+    s = re.sub(r"<[^>]+>", "", s)
+    for a, b in (("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'), ("&#39;", "'")):
+        s = s.replace(a, b)
+    s = re.sub(r"[ \t]+", " ", s)
+    s = re.sub(r"\n\s*", "\n", s)
+    return s.strip()
+
+def norm(name):
+    return re.sub(r"[^a-z0-9]", "", name.lower().replace("’", "'"))
+
+def shard(name):
+    n = norm(name)
+    return (n[:3] or "_").ljust(3, "_")
+
+entries = collections.defaultdict(list)
+count = 0
+for pack, kind in PACKS.items():
+    for f in glob.glob(os.path.join(SRC, "packs/pf2e", pack, "**/*.json"), recursive=True):
+        try: d = json.load(open(f))
+        except Exception: continue
+        if "system" not in d or "name" not in d: continue
+        s = d["system"]
+        if d.get("type") in ("kit", "treasure") and not s.get("description", {}).get("value"): continue
+        tr = s.get("traits", {}) or {}
+        e = {"n": d["name"], "k": kind, "d": clean(s.get("description", {}).get("value", ""))}
+        lvl = (s.get("level") or {}).get("value")
+        if lvl is not None: e["l"] = lvl
+        if tr.get("value"): e["t"] = tr["value"]
+        if tr.get("rarity") and tr["rarity"] != "common": e["r"] = tr["rarity"]
+        at = (s.get("actionType") or {}).get("value"); ac = (s.get("actions") or {}).get("value")
+        if at == "action" and ac: e["a"] = ac
+        elif at in ("reaction", "free"): e["a"] = at
+        pre = [p.get("value") for p in (s.get("prerequisites") or {}).get("value", []) if p.get("value")]
+        if pre: e["p"] = "; ".join(pre)
+        if kind == "spell":
+            t = (s.get("time") or {}).get("value")
+            if t: e["a"] = int(t) if t.isdigit() else t
+            if tr.get("traditions"): e["tr"] = tr["traditions"]
+            for key, src in (("rg", (s.get("range") or {}).get("value")), ("tg", (s.get("target") or {}).get("value")),
+                             ("du", (s.get("duration") or {}).get("value"))):
+                if src: e[key] = src
+            if (s.get("duration") or {}).get("sustained"): e["su"] = 1
+            ar = s.get("area")
+            if ar and ar.get("value"): e["ar"] = f'{ar["value"]}-foot {ar.get("type", "")}'
+            sv = ((s.get("defense") or {}).get("save") or {})
+            if sv.get("statistic"): e["sv"] = sv["statistic"] + (":basic" if sv.get("basic") else "")
+            if ((s.get("defense") or {}).get("passive") or {}).get("statistic") == "ac": e["sv"] = "ac"
+            dm = [{"f": v.get("formula"), "y": ",".join(filter(None, [v.get("category"), v.get("type")]))}
+                  for v in (s.get("damage") or {}).values() if v.get("formula")]
+            if dm: e["dm"] = dm
+            h = s.get("heightening") or {}
+            if h.get("type") == "interval" and h.get("damage"):
+                e["hi"] = {"i": h.get("interval", 1), "d": list(h["damage"].values())}
+            if "cantrip" in tr.get("value", []): e["ct"] = 1
+            if "focus" in tr.get("value", []): e["fo"] = 1
+        if kind == "item":
+            pr = (s.get("price") or {}).get("value") or {}
+            if pr: e["pr"] = " ".join(f"{v} {k}" for k, v in pr.items() if v)
+            bk = (s.get("bulk") or {}).get("value")
+            if bk is not None: e["bk"] = "L" if bk == 0.1 else bk
+            us = (s.get("usage") or {}).get("value")
+            if us: e["us"] = us
+        entries[shard(d["name"])].append(e)
+        count += 1
+
+os.makedirs(OUT, exist_ok=True)
+for f in glob.glob(os.path.join(OUT, "*.json")): os.remove(f)
+total = 0
+for key, list_ in entries.items():
+    data = collections.defaultdict(list)
+    for e in list_: data[norm(e["n"])].append(e)
+    txt = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    total += len(txt)
+    open(os.path.join(OUT, key + ".json"), "w").write(txt)
+json.dump({"v": 1, "count": count}, open(os.path.join(OUT, "index.json"), "w"))
+print(f"{count} записей, {len(entries)} файлов, {total / 1e6:.1f} МБ")

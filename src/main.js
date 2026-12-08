@@ -12,6 +12,7 @@ import {
 import {
   ELEMENTS, dmgRu, TRAIT_RU, JUNCTIONS, JUNCTION_KINDS, junctionsOf, hasJunction, skillJunctionBonus, dieUp, VERSATILE_BLASTS, isKineticist, blastDice, attenuator, characterImpulses, detectElements, evalFormula, SAVE_RU, actionsGlyph,
 } from "./kineticist.js";
+import { lookup, pick, heighten } from "./ref.js";
 import { TRAITS, defaultTraits, parseTraits, traitMap, traitLabel } from "./traits.js";
 import { rollDie, rollFormula, leadingFormula, fmtMod } from "./dice.js";
 import {
@@ -513,6 +514,7 @@ function render() {
   const rec = activeRec();
   const c = sheetOf(rec);
   const scroll = document.querySelector(".content")?.scrollTop || 0;
+  const refScroll = document.querySelector(".ref-body")?.scrollTop || 0;
   const sheetTabs = new Set(["main", "skills", "attacks", "kin", "spells", "feats", "gear", "history"]);
   if (sheetTabs.has(ui.tab) && !c) ui.tab = rec ? "main" : "chars";
   const tabs = TABS.filter(([k]) => c || !sheetTabs.has(k))
@@ -541,9 +543,12 @@ function render() {
     ${c && sheetTabs.has(ui.tab) ? renderActions(rec, true) + renderCondBar(rec, "sheet") : ""}
     <nav class="tabs">${tabs}</nav>
     <div class="content">${renderAsk()}${body}</div>
-    ${renderLog()}`;
+    ${renderLog()}${renderRefSheet()}`;
   const content = document.querySelector(".content");
   if (content) content.scrollTop = scroll;
+  const rb = document.querySelector(".ref-body");
+  if (rb) rb.scrollTop = ui.refScrollTop ? 0 : refScroll;
+  ui.refScrollTop = false;
 }
 
 function renderWaiting(rec) {
@@ -1035,7 +1040,7 @@ function renderImpulse(imp, c, rec, k) {
   // Кратко, пока описание свёрнуто: все броски урона и спасброски из текста
   const quick = (imp.d.match(/\{\{[DC]:[^}]*\}\}/g) || []).map((t) => renderImpulseText(t, imp, c, k)).join(" ");
   return `<div class="card impulse">
-    <div class="title-row"><div><a href="${aon(imp.name)}" target="_blank" rel="noopener"><b>${esc(imp.name)}</b></a>
+    <div class="title-row"><div>${refBtn(imp.name, { kind: "feat", dc: k.dc, atk: k.atk, html: `<b>${esc(imp.name)}</b>` })}
       <span class="act-g">${actionsGlyph(imp.a)}</span></div><span class="muted small">${esc(els)} · ${imp.l} ур.</span></div>
     <div class="traits">${traits}</div>
     ${attack}
@@ -1044,6 +1049,115 @@ function renderImpulse(imp, c, rec, k) {
     ${jn.length ? `<div class="muted small">${esc(jn.join("; "))}</div>${juncButtons(rec, c, k, imp.e)}` : ""}
     <div class="row-actions"><button class="mini" data-kin-open="${esc(imp.name)}">${open ? "Свернуть" : "Подробнее"}</button>${over}</div>
   </div>`;
+}
+
+// ---------- справочник внутри окна (вместо перехода на сторонний сайт) ----------
+const refCache = new Map(); // название -> записи (null — загружается)
+const KIND_RU = { feat: "Черта", item: "Предмет", feature: "Особенность", action: "Действие", heritage: "Наследие",
+  background: "Предыстория", condition: "Состояние", deity: "Божество" };
+
+function refBtn(name, opts = {}) {
+  if (!name) return "";
+  const data = { ref: name, "ref-kind": opts.kind, "ref-rank": opts.rank, "ref-dc": opts.dc, "ref-atk": opts.atk, "ref-push": opts.push ? 1 : undefined };
+  const attrs = Object.entries(data).filter(([, v]) => v !== undefined && v !== null && v !== "")
+    .map(([k, v]) => `data-${k}="${esc(v)}"`).join(" ");
+  return `<button class="ref ${opts.cls || ""}" ${attrs} ${opts.title ? `title="${esc(opts.title)}"` : ""}>${opts.html ?? esc(opts.label ?? name)}</button>`;
+}
+
+function openRef(item, push) {
+  ui.refStack = push ? [...(ui.refStack || []), item] : [item];
+  ui.refScrollTop = true;
+  if (!refCache.has(item.name)) {
+    refCache.set(item.name, null);
+    lookup(item.name).then((e) => { refCache.set(item.name, e); render(); });
+  }
+  render();
+}
+
+function renderRich(d, ctx) {
+  return String(d || "").split(/(\{\{[DCTR]:[^}]*\}\})/).map((part) => {
+    const m = /^\{\{([DCTR]):([^}]*)\}\}$/.exec(part);
+    if (!m) return esc(part).replace(/\n/g, "<br>");
+    const [, kind, body] = m;
+    if (kind === "D") {
+      return body.split(";").map((p) => {
+        const [expr, type = ""] = p.split("#");
+        let f;
+        try { f = evalFormula(expr, ctx.level, ctx); } catch { return `<b>${esc(expr.replace(/@[\w.]+/g, "…"))} ${esc(dmgRu(type))}</b>`; }
+        return `<button class="mini dmgtok" data-kroll="${esc(f)}" data-kname="${esc(ctx.name)}" data-ktype="${esc(type)}">🎲 ${esc(f)} ${esc(dmgRu(type))}</button>`;
+      }).join(" + ");
+    }
+    if (kind === "C") {
+      const [what, basic, dc] = body.split(":");
+      const isSave = SAVE_RU[what];
+      const dcv = dc || ctx.dc;
+      const name = isSave ? `${basic === "basic" ? "базовый " : ""}спасбросок ${SAVE_RU[what]}`
+        : what === "flat" ? "чистая проверка" : what === "perception" ? "проверка Восприятия" : `проверка: ${skillLabel(what)}`;
+      return `<b>${esc(name)}${dcv ? ` (КС ${esc(dcv)})` : ""}</b>`;
+    }
+    if (kind === "T") { const [shape, dist] = body.split(":"); return `<b>${esc(dist)}-foot ${esc(shape)}</b>`; }
+    return refBtn(body, { push: true });
+  }).join("");
+}
+
+function renderRefEntry(e, top, c) {
+  const L = c?.level || 1;
+  const isSpell = e.k === "spell";
+  const rank = isSpell ? (top.rank || (e.ct || e.fo ? Math.max(e.l || 1, Math.ceil(L / 2)) : e.l)) : undefined;
+  const ctx = { name: e.n, level: L, rank, itemLevel: e.l, abil: c?.abil, dc: top.dc || (isSpell ? "" : c?.classDC) };
+  const kind = isSpell ? (e.ct ? "Чары" : e.fo ? "Фокусное заклинание" : "Заклинание") : KIND_RU[e.k] || e.k;
+  const lvl = e.l == null ? "" : isSpell && !e.ct ? `${e.l} круг` : `${e.l} ур.`;
+  const traits = (e.t || []).map((t) => `<span class="trait">${esc(TRAIT_RU[t] || TRAITS[t]?.ru || t)}</span>`).join("");
+  const rows = [];
+  const row = (k, v) => v && rows.push(`<div><b>${k}:</b> ${esc(v)}</div>`);
+  row("Требования", e.p);
+  if (isSpell) {
+    row("Традиции", (e.tr || []).join(", "));
+    row("Дистанция", e.rg); row("Область", e.ar); row("Цели", e.tg);
+    if (e.sv) row("Защита", e.sv === "ac" ? "КБ (атака заклинанием)" : `${e.sv.endsWith(":basic") ? "базовый " : ""}спасбросок ${SAVE_RU[e.sv.split(":")[0]] || e.sv}${top.dc ? ` против КС ${top.dc}` : ""}`);
+    row("Длительность", [e.su ? "поддерживаемое" : "", e.du].filter(Boolean).join(", "));
+  }
+  if (e.k === "item") { row("Цена", e.pr); row("Вес", e.bk === 0 ? "—" : e.bk); row("Использование", e.us); }
+  // Урон заклинания с усилением
+  let dmg = "";
+  if (isSpell && e.dm?.length) {
+    const times = e.hi ? Math.floor((rank - e.l) / e.hi.i) : 0;
+    dmg = e.dm.map((x, i) => {
+      let f = heighten(x.f, e.hi?.d?.[i], times);
+      try { f = evalFormula(f, L, ctx); } catch { return ""; }
+      return `<button class="dmg" data-kroll="${esc(f)}" data-kname="${esc(e.n)}" data-ktype="${esc(x.y)}">🎲 ${esc(f)} ${esc(dmgRu(x.y))}</button>`;
+    }).join(" ");
+    if (dmg && rank !== e.l) dmg += ` <span class="muted small">(усилено до ${rank} круга)</span>`;
+  }
+  const atk = isSpell && e.sv === "ac" && top.atk !== undefined && top.atk !== ""
+    ? [0, -5, -10].map((p, n) => `<button data-roll="${esc(e.n)}: атака заклинанием${n ? ` (${n + 1}-я)` : ""}" data-mod="${Number(top.atk) + p}">${fmtMod(Number(top.atk) + p)}</button>`).join("")
+    : "";
+  return `${e.alias ? `<div class="status">В ремастере называется «${esc(e.alias)}» — описание по новой версии.</div>` : ""}
+    <div class="muted small">${esc(kind)} ${esc(lvl)} <span class="act-g">${actionsGlyph(e.a)}</span>${e.r ? ` · ${esc(e.r)}` : ""}</div>
+    ${traits ? `<div class="traits">${traits}</div>` : ""}
+    ${rows.length ? `<div class="ref-rows">${rows.join("")}</div>` : ""}
+    ${atk || dmg ? `<div class="wrow">${atk}${dmg}</div>` : ""}
+    <div class="ref-text">${renderRich(e.d, ctx)}</div>`;
+}
+
+function renderRefSheet() {
+  const top = ui.refStack?.at(-1);
+  if (!top) return "";
+  const entries = refCache.get(top.name);
+  let body;
+  if (!entries) body = `<p class="muted">Загружаю…</p>`;
+  else {
+    const e = pick(entries, top.kind);
+    body = e ? renderRefEntry(e, top, activeChar()) : `<p class="muted">В справочнике нет описания «${esc(top.name)}».</p>`;
+  }
+  return `<button class="ref-backdrop" data-action="ref-close" aria-label="Закрыть"></button>
+    <div class="ref-sheet">
+      <div class="ref-head">${ui.refStack.length > 1 ? `<button class="mini" data-action="ref-back" title="Назад">←</button>` : ""}
+        <b>${esc(top.name)}</b><button class="mini" data-action="ref-close" title="Закрыть">×</button></div>
+      <div class="ref-body">${body}
+        <div class="muted small ref-src">Описание из открытых данных PF2e для Foundry VTT (на английском).
+          <a href="${aon(top.name)}" target="_blank" rel="noopener">Archives of Nethys ↗</a></div></div>
+    </div>`;
 }
 
 // ---------- оружие и признаки ----------
@@ -1108,7 +1222,7 @@ function renderAttacks(c, rec) {
              backstabber, two-hand d10, versatile P, volley 30, twin, thrown 20, reach…</div>`
         : "";
       return `<div class="card weapon">
-        <div class="wname"><a href="${aon(w.baseName)}" target="_blank" rel="noopener">${esc(w.name)}</a>
+        <div class="wname">${refBtn(w.baseName, { kind: "item", label: w.name })}
           ${w.runes.length ? `<span class="muted"> · ${esc(w.runes.join(", "))}</span>` : ""}</div>
         <div class="traits">${chips}${can ? `<button class="mini" data-wt-edit="${esc(key)}" title="Изменить признаки">✎</button>` : ""}</div>
         ${edit}
@@ -1169,7 +1283,7 @@ function renderSpells(c, e) {
               ).join("")}</span>`
             : r.rank === 0 ? `<span class="muted small">∞</span>` : "";
         return `<div class="rank-row"><div class="rank-h"><b>${r.rank === 0 ? "Чары" : r.rank + " круг"}</b>${slots}</div>
-          <div class="spells">${list.map((s) => `<a href="${aon(s)}" target="_blank" rel="noopener">${esc(s)}</a>`).join("")}</div></div>`;
+          <div class="spells">${list.map((s) => refBtn(s, { kind: "spell", rank: r.rank || undefined, dc: cs.dc, atk: cs.attack })).join("")}</div></div>`;
       })
       .join("");
     out.push(`<div class="card">
@@ -1189,7 +1303,7 @@ function renderSpells(c, e) {
         .map(
           (f) => `<div class="wrow"><span class="muted">${esc(f.tradition)}</span>
             <button data-roll="Фокусное: атака" data-mod="${f.attack}">Атака ${fmtMod(f.attack)}</button><span class="pill">КС ${f.dc}</span></div>
-            <div class="spells">${[...f.cantrips, ...f.spells].map((s) => `<a href="${aon(s)}" target="_blank" rel="noopener">${esc(s)}</a>`).join("")}</div>`
+            <div class="spells">${[...f.cantrips, ...f.spells].map((s) => refBtn(s, { kind: "spell", dc: f.dc, atk: f.attack })).join("")}</div>`
         )
         .join("")}</div>`);
   }
@@ -1208,14 +1322,14 @@ function renderFeats(c, rec) {
       ${list
         .map(
           (f) => `<div class="feat"><span class="lvl">${esc(f.level)}</span>
-            <a href="${aon(f.name)}" target="_blank" rel="noopener">${esc(f.name)}</a>${f.extra ? ` <span class="muted">(${esc(f.extra)})</span>` : ""}</div>`
+            ${refBtn(f.name, { kind: "feat" })}${f.extra ? ` <span class="muted">(${esc(f.extra)})</span>` : ""}</div>`
         )
         .join("")}</div>`
     )
     .join("");
   const specials = c.specials.length
     ? `<div class="card"><div class="wname">Особенности</div><div class="spells">${c.specials
-        .map((s) => `<a href="${aon(s)}" target="_blank" rel="noopener">${esc(s)}</a>`)
+        .map((s) => refBtn(s, { kind: "feature" }))
         .join("")}</div></div>`
     : "";
   return renderFA(c, rec) + specials + featHtml;
@@ -1286,7 +1400,7 @@ function renderGear(c, rec) {
     const del = can && it.extra ? `<button class="mini" data-inv-del="${n}" data-rec="${rid}" title="Убрать">×</button>` : "";
     const changed = it.base !== null && it.qty !== it.base ? ` <span class="muted small">(в билде ${it.base})</span>` : "";
     return `<div class="feat inv ${it.qty ? "" : "dim"}"><span class="lvl">${it.qty}×</span>
-      <a href="${aon(it.name)}" target="_blank" rel="noopener">${esc(it.name)}</a>${it.invested ? ` <span class="pill small">вложено</span>` : ""}${it.extra ? ` <span class="pill small">добавлено</span>` : ""}${changed}
+      ${refBtn(it.name, { kind: "item" })}${it.invested ? ` <span class="pill small">вложено</span>` : ""}${it.extra ? ` <span class="pill small">добавлено</span>` : ""}${changed}
       <span class="sp"></span>${ctrls}${del}</div>`;
   };
   const cons = list.filter((it) => isConsumable(it.name));
@@ -1826,7 +1940,7 @@ function renderFA(c, rec) {
       const v = fa.feats?.[l] || "";
       return `<div class="fa-row"><span class="lvl">${l}</span>
         <input data-fa-feat="${l}" value="${esc(v)}" placeholder="Черта архетипа ${l} ур."/>
-        ${v ? `<a href="${aon(v)}" target="_blank" rel="noopener" title="Archives of Nethys">↗</a>` : ""}</div>`;
+        ${v ? refBtn(v, { kind: "feat", label: "ℹ", title: "Описание черты" }) : ""}</div>`;
     })
     .join("");
   const skills = Object.entries(fa.skills || {})
@@ -2081,6 +2195,9 @@ app.addEventListener("click", (ev) => {
     return a?.choices[Number(d.ask)]?.fn?.();
   }
   if (d.tab) { ui.tab = d.tab; return render(); }
+  if (d.ref) {
+    return openRef({ name: d.ref, kind: d.refKind, rank: d.refRank ? Number(d.refRank) : undefined, dc: d.refDc, atk: d.refAtk }, !!d.refPush);
+  }
   if (d.condAdd) return changeCond(d.rec, d.condAdd, "inc");
   if (d.condInc) return changeCond(d.rec, d.condInc, "inc");
   if (d.condDec) return changeCond(d.rec, d.condDec, "dec");
@@ -2225,6 +2342,8 @@ app.addEventListener("click", (ev) => {
       }, `Состояние: продолжительный урон ${val}`);
     }
     case "end-turn": return endTurn(d.rec);
+    case "ref-close": ui.refStack = null; return render();
+    case "ref-back": ui.refStack = ui.refStack.slice(0, -1); ui.refScrollTop = true; return render();
     case "kin-aura": {
       const rec = roster[d.rec];
       const on = !rec.st.aura;
