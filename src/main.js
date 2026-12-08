@@ -4,6 +4,7 @@ import {
   ABILITIES, SKILLS, PROF_RANKS, PROF_NAMES, parseBuild, computeCharacter, extractPathbuilderId, withExtras, faLevels,
 } from "./pathbuilder.js";
 import { diffBuilds } from "./diff.js";
+import { TYPES, TARGETS, PRESETS, applicable, stack, describe, fmtVal } from "./effects.js";
 import {
   configure, cloudOn, campaign, testCloud, saveRecCloud, saveBuildCloud, addVersionCloud, addEventCloud,
   listEventsCloud, listCharsCloud, getBuildCloud, exportCloud, adminStatus, adminVerify, adminSetPassword, deleteCharCloud, clearHistoryCloud,
@@ -154,7 +155,30 @@ async function sendRoll(text, variant, data) {
   if (inOBR) await OBR.broadcast.sendMessage(ROLL_CHANNEL, { text, hidden: ui.hidden, variant }, { destination: "REMOTE" });
 }
 
-function rollCheck(label, mod) {
+// ---------- баффы и дебаффы ----------
+const activeMods = () => activeRec()?.st?.mods || [];
+const effFor = (kind) => stack(applicable(activeMods(), kind));
+
+/** Снимает одноразовые эффекты, которые только что сработали */
+function consumeOnce(used) {
+  const ids = used.filter((m) => m.once).map((m) => m.id);
+  if (!ids.length) return;
+  updateState((s) => { s.mods = (s.mods || []).filter((m) => !ids.includes(m.id)); },
+    `Эффект израсходован: ${used.filter((m) => m.once).map((m) => m.name).join(", ")}`);
+}
+
+function addEffect(m) {
+  const eff = { id: newId(), on: true, once: false, ...m };
+  delete eff.pair;
+  updateState((s) => { s.mods = [...(s.mods || []), eff]; },
+    `Эффект: ${eff.name} (${fmtVal(eff.value)} ${TYPES[eff.type]}, ${TARGETS[eff.target]}${eff.once ? ", на 1 бросок" : ""})`);
+}
+
+function rollCheck(label, mod, kind = "check") {
+  const eff = effFor(kind);
+  const base = mod;
+  mod = base + eff.total;
+  const effText = eff.used.length ? ` (${fmtMod(base)} база; ${describe(eff.used)})` : "";
   const c = activeChar();
   const d = rollDie(20);
   let tag = "", variant = "DEFAULT";
@@ -162,8 +186,9 @@ function rollCheck(label, mod) {
   if (d === 1) { tag = " — нат. 1"; variant = "ERROR"; }
   const rec = activeRec();
   if (rec) addStats(rec.id, (s) => { s.n++; s.sum += d; if (d === 20) s.n20++; if (d === 1) s.n1++; });
-  sendRoll(`${c?.name ?? ctx.playerName}: ${label} — 🎲${d} ${fmtMod(mod)} = ${d + mod}${tag}`, variant,
-    { label, d20: d, mod, total: d + mod });
+  sendRoll(`${c?.name ?? ctx.playerName}: ${label} — 🎲${d} ${fmtMod(mod)} = ${d + mod}${tag}${effText}`, variant,
+    { label, d20: d, mod, total: d + mod, effects: eff.used.map((m) => ({ name: m.name, value: m.value })) });
+  consumeOnce(eff.used);
 }
 
 function rollDamage(label, formula, extras = [], crit = false) {
@@ -186,11 +211,20 @@ function rollDamage(label, formula, extras = [], crit = false) {
     if (r) { total += r.total; countDice(r); bits.push(`${r.total} ${ex.replace(f, "").trim()} (${r.text})`); }
     else bits.push(ex);
   }
+  // эффекты к урону: числа и кубы
+  const eff = effFor("damage");
+  if (eff.total) { total += eff.total; bits.push(`${fmtMod(eff.total)} эффекты`); }
+  for (const f of eff.formulas) {
+    const r = rollFormula(f);
+    if (r) { total += r.total; countDice(r); bits.push(`${r.total} (${r.text})`); }
+  }
+  if (eff.used.length) bits.push(`[${describe(eff.used)}]`);
   if (crit) total *= 2;
   const rec = activeRec();
   if (rec && diceExp) addStats(rec.id, (s) => { s.ds += diceSum; s.de += diceExp; });
   sendRoll(`${c?.name ?? ctx.playerName}: урон ${label}${crit ? " (КРИТ ×2)" : ""} — ${total}  [${bits.join(" + ")}]`,
     crit ? "WARNING" : "DEFAULT", { label: "урон " + label, total, crit, diceSum, diceExp });
+  consumeOnce(eff.used);
 }
 
 // ---------- импорт ----------
@@ -485,6 +519,7 @@ function render() {
     ${c ? renderHeader(c, rec.st) : `<div class="header"><div class="title">Pathfinder 2e · Pathbuilder</div>
       <div class="sub">${isGM() ? "Вы ГМ" : esc(ctx.playerName)}</div></div>`}
     <nav class="tabs">${tabs}</nav>
+    ${c && sheetTabs.has(ui.tab) && ui.tab !== "attacks" ? renderEffectsBar() : ""}
     <div class="content">${renderAsk()}${body}</div>
     ${renderLog()}`;
   const content = document.querySelector(".content");
@@ -706,9 +741,53 @@ function renderSkills(c) {
   return `<input class="filter" id="skillFilter" placeholder="Поиск навыка…" value="${esc(ui.skillFilter)}"/>${rows}`;
 }
 
+function renderEffects() {
+  const mods = activeMods();
+  const atk = effFor("attack"), dmg = effFor("damage");
+  const usedIds = new Set([...atk.used, ...dmg.used, ...effFor("check").used].map((m) => m.id));
+  const list = mods.map((m) => `<div class="eff ${m.on ? "" : "off"}">
+      <input type="checkbox" data-eff-toggle="${esc(m.id)}" ${m.on ? "checked" : ""} title="Вкл/выкл"/>
+      <span class="eff-name"><span>${esc(m.name)}${m.once ? ` <span class="pill small">1 бросок</span>` : ""}</span>
+        <span class="muted small">${TYPES[m.type]}, ${TARGETS[m.target]}${m.on && !usedIds.has(m.id) ? " · не складывается" : ""}</span></span>
+      ${typeof m.value === "number" ? `<button class="mini" data-eff-dec="${esc(m.id)}">−</button>` : ""}
+      <b class="eff-val">${esc(fmtVal(m.value))}</b>
+      ${typeof m.value === "number" ? `<button class="mini" data-eff-inc="${esc(m.id)}">+</button>` : ""}
+      <button class="mini" data-eff-del="${esc(m.id)}" title="Убрать">×</button></div>`).join("");
+  const presets = PRESETS.map((p, i) => `<button class="chip" data-preset="${i}" title="${esc(`${fmtVal(p.value)} ${TYPES[p.type]}, ${TARGETS[p.target]}`)}">${esc(p.name)}</button>`).join("");
+  return `<details class="card effects" ${(ui.effOpen ?? mods.length > 0) ? "open" : ""}>
+    <summary class="wname">Баффы и дебаффы ${mods.some((m) => m.on) ? `<span class="muted small">атака ${fmtMod(atk.total)}, урон ${fmtMod(dmg.total)}${dmg.formulas.length ? " +" + dmg.formulas.join("+") : ""}</span>` : ""}</summary>
+    ${list}
+    <div class="chips">${presets}</div>
+    <div class="eff-form">
+      <input id="effName" placeholder="Название (напр. Фланг, Ярость)"/>
+      <input id="effValue" placeholder="+2, −1 или 1d6" class="eff-num"/>
+    </div>
+    <div class="eff-form">
+      <select id="effTarget">${Object.entries(TARGETS).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+      <select id="effType">${Object.entries(TYPES).map(([k, v]) => `<option value="${k}" ${k === "circumstance" ? "selected" : ""}>${v}</option>`).join("")}</select>
+    </div>
+    <div class="eff-form">
+      <label class="toggle small"><input type="checkbox" id="effOnce"/> только на 1 бросок</label>
+      <button data-action="eff-add">Добавить</button>
+    </div>
+    <div class="muted small">Бонусы одного типа не складываются (берётся лучший), штрафы одного типа — берётся худший,
+      бонусы и штрафы «без типа» складываются. «Ко всем проверкам» действует и на атаки.</div>
+  </details>`;
+}
+
+/** Полоска активных эффектов под вкладками */
+function renderEffectsBar() {
+  const on = activeMods().filter((m) => m.on);
+  if (!on.length) return "";
+  return `<div class="effbar" title="Активные баффы и дебаффы — учитываются в бросках">
+    ${on.map((m) => `<span class="pill ${String(m.value).startsWith("-") ? "neg" : "pos"}">${esc(m.name)} ${esc(fmtVal(m.value))}</span>`).join("")}
+    <button class="mini" data-tab="attacks">изменить</button></div>`;
+}
+
 function renderAttacks(c) {
-  if (!c.weapons.length) return `<p class="muted">Оружия в экспорте нет.</p>`;
-  return c.weapons
+  const atk = effFor("attack").total;
+  if (!c.weapons.length) return renderEffects() + `<p class="muted">Оружия в экспорте нет.</p>`;
+  return renderEffects() + c.weapons
     .map((w, i) => {
       const map = [0, -5, -10];
       return `<div class="card weapon">
@@ -718,7 +797,8 @@ function renderAttacks(c) {
           ${map
             .map(
               (p, k) =>
-                `<button data-roll="${esc(w.name)}: атака${k ? ` (${k + 1}-я)` : ""}" data-mod="${w.attack + p}">${fmtMod(w.attack + p)}</button>`
+                `<button class="${atk ? "boosted" : ""}" data-kind="attack" data-roll="${esc(w.name)}: атака${k ? ` (${k + 1}-я)` : ""}" data-mod="${w.attack + p}"
+                  title="${atk ? `С эффектами: ${fmtMod(w.attack + p + atk)} (база ${fmtMod(w.attack + p)})` : ""}">${fmtMod(w.attack + p + atk)}</button>`
             )
             .join("")}
           <button class="dmg" data-dmg="${i}">${esc(w.damage)} ${esc(w.damageType)}</button>
@@ -752,7 +832,7 @@ function renderSpells(c, e) {
     out.push(`<div class="card">
       <div class="wname">${esc(cs.name)} <span class="muted small">${esc(cs.tradition || "")} ${esc(cs.type || "")}</span></div>
       <div class="wrow">
-        <button data-roll="${esc(cs.name)}: атака заклинанием" data-mod="${cs.attack}">Атака ${fmtMod(cs.attack)}</button>
+        <button data-kind="attack" data-roll="${esc(cs.name)}: атака заклинанием" data-mod="${cs.attack}">Атака ${fmtMod(cs.attack)}</button>
         <span class="pill">КС ${cs.dc}</span>
       </div>${ranks}</div>`);
   });
@@ -765,7 +845,7 @@ function renderSpells(c, e) {
       ${c.focus
         .map(
           (f) => `<div class="wrow"><span class="muted">${esc(f.tradition)}</span>
-            <button data-roll="Фокусное: атака" data-mod="${f.attack}">Атака ${fmtMod(f.attack)}</button><span class="pill">КС ${f.dc}</span></div>
+            <button data-kind="attack" data-roll="Фокусное: атака" data-mod="${f.attack}">Атака ${fmtMod(f.attack)}</button><span class="pill">КС ${f.dc}</span></div>
             <div class="spells">${[...f.cantrips, ...f.spells].map((s) => `<a href="${aon(s)}" target="_blank" rel="noopener">${esc(s)}</a>`).join("")}</div>`
         )
         .join("")}</div>`);
@@ -1108,7 +1188,26 @@ app.addEventListener("click", (ev) => {
     return a?.choices[Number(d.ask)]?.fn?.();
   }
   if (d.tab) { ui.tab = d.tab; return render(); }
-  if (d.roll !== undefined && d.mod !== undefined) return rollCheck(d.roll, Number(d.mod));
+  if (d.roll !== undefined && d.mod !== undefined) return rollCheck(d.roll, Number(d.mod), d.kind || "check");
+  if (d.preset !== undefined) {
+    const pr = PRESETS[Number(d.preset)];
+    addEffect(pr);
+    if (pr.pair) addEffect({ ...pr.pair, name: pr.name + " (урон)" });
+    return;
+  }
+  if (d.effToggle) {
+    return updateState((s) => { const m = s.mods.find((x) => x.id === d.effToggle); if (m) m.on = !m.on; },
+      (s) => { const m = s.mods.find((x) => x.id === d.effToggle); return `Эффект «${m?.name}» ${m?.on ? "включён" : "выключен"}`; });
+  }
+  if (d.effInc || d.effDec) {
+    const id = d.effInc || d.effDec;
+    return updateState((s) => { const m = s.mods.find((x) => x.id === id); if (m) m.value = Number(m.value) + (d.effInc ? 1 : -1); },
+      (s) => { const m = s.mods.find((x) => x.id === id); return `Эффект «${m?.name}»: ${fmtVal(m?.value)}`; });
+  }
+  if (d.effDel) {
+    const m = activeMods().find((x) => x.id === d.effDel);
+    return updateState((s) => { s.mods = (s.mods || []).filter((x) => x.id !== d.effDel); }, `Эффект снят: ${m?.name}`);
+  }
   if (d.dmg !== undefined) {
     const w = activeChar().weapons[Number(d.dmg)];
     return rollDamage(w.name, w.damage, w.extra, !!d.crit);
@@ -1165,6 +1264,20 @@ app.addEventListener("click", (ev) => {
     case "import-id": return importById(document.getElementById("pbId").value);
     case "hist-reload": return loadHistory(activeRec(), true);
     case "hist-clear": return clearHistory();
+    case "eff-add": {
+      const name = document.getElementById("effName").value.trim();
+      const raw = document.getElementById("effValue").value.trim().replace(/[−–]/g, "-").replace(/\s+/g, "");
+      const target = document.getElementById("effTarget").value;
+      const type = document.getElementById("effType").value;
+      const once = document.getElementById("effOnce").checked;
+      let value;
+      if (/^[+-]?\d+$/.test(raw)) value = Number(raw);
+      else if (target === "damage" && rollFormula(raw.replace(/^\+/, ""))) value = raw.replace(/^\+/, "");
+      else return notify(target === "damage" ? "Значение: число (+2, −1) или кубы (1d6)" : "Значение: число, например +2 или −1", "ERROR");
+      if (!value) return notify("Значение не может быть нулём", "ERROR");
+      ui.effOpen = true;
+      return addEffect({ name: name || (value > 0 ? "Бонус" : "Штраф"), value, type, target, once });
+    }
     case "admin-save": return saveAdminPass();
     case "admin-forget": localStorage.removeItem(ADMIN_KEY); ui.adminMsg = ""; return render();
     case "fa-skill-add": {
@@ -1191,6 +1304,11 @@ app.addEventListener("click", (ev) => {
       return;
   }
 });
+
+// Запоминаем, раскрыт ли блок эффектов, чтобы перерисовка его не сворачивала
+app.addEventListener("toggle", (ev) => {
+  if (ev.target.classList?.contains("effects")) ui.effOpen = ev.target.open;
+}, true);
 
 app.addEventListener("keydown", (ev) => {
   if (ev.key !== "Enter") return;

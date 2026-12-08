@@ -131,3 +131,21 @@ button.primary { background: var(--primary); color: var(--primary-contrast); bor
 button.danger { background: #b3261e; color: #fff; border-color: #b3261e; font-weight: 600; }
 button.danger:hover:not(:disabled) { background: #d32f2f; }
 .row-actions.wrap { flex-wrap: wrap; }
+
+.effects { gap: 6px; }
+.eff { display: flex; align-items: center; gap: 6px; padding: 3px 0; border-bottom: 1px solid var(--line); }
+.eff input[type=checkbox] { width: auto; }
+.eff.off { opacity: .5; }
+.eff-name { flex: 1; display: flex; flex-direction: column; }
+.eff-val { min-width: 34px; text-align: center; }
+.eff-form { display: flex; gap: 6px; align-items: center; }
+.eff-form input, .eff-form select { flex: 1; max-width: none; }
+.eff-form .eff-num { flex: 0 0 110px; }
+.eff-form .toggle { flex: 1; font-weight: 400; }
+.effbar { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding: 6px 12px 0; }
+.pill.pos { background: color-mix(in srgb, #2e7d32 45%, transparent); }
+.pill.neg { background: color-mix(in srgb, #b3261e 45%, transparent); }
+button.boosted { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
+.eff-name .pill { align-self: flex-start; padding: 0 6px; font-size: 10px; }
+label.toggle.small { flex-direction: row; align-items: center; }
+.eff-form .toggle input { flex: 0 0 auto; width: auto; }
