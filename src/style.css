@@ -199,3 +199,11 @@ input.qty { width: 64px; flex: 0 0 auto; }
   border: 1px solid rgba(255, 255, 255, .12); cursor: help; text-transform: lowercase; }
 .wopts { margin: 4px 0; }
 .wrow button.last { outline: 2px solid var(--primary); }
+
+/* ---- кинетик ---- */
+.impulse .act-g { color: var(--primary); margin-left: 6px; }
+.imp-text { font-size: 12.5px; line-height: 1.45; max-height: 3.1em; overflow: hidden; position: relative; margin-top: 4px; }
+.imp-text.open { max-height: none; }
+.imp-text .dmgtok { margin: 1px 2px; }
+button.mini.on { background: rgba(95, 207, 128, .2); color: #5fcf80; }
+.imp-quick { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; font-size: 12px; margin-top: 4px; }

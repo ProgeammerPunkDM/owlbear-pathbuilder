@@ -9,6 +9,9 @@ import {
   configure, cloudOn, campaign, testCloud, saveRecCloud, saveBuildCloud, addVersionCloud, addEventCloud,
   listEventsCloud, listSessionEventsCloud, listCharsCloud, getBuildCloud, exportCloud, adminStatus, adminVerify, adminSetPassword, deleteCharCloud, clearHistoryCloud,
 } from "./cloud.js";
+import {
+  ELEMENTS, dmgRu, TRAIT_RU, isKineticist, blastDice, attenuator, characterImpulses, detectElements, evalFormula, SAVE_RU, actionsGlyph,
+} from "./kineticist.js";
 import { TRAITS, defaultTraits, parseTraits, traitMap, traitLabel } from "./traits.js";
 import { rollDie, rollFormula, leadingFormula, fmtMod } from "./dice.js";
 import {
@@ -501,7 +504,7 @@ function renderAsk() {
 
 // ---------- отрисовка ----------
 const TABS = [
-  ["main", "Лист"], ["skills", "Навыки"], ["attacks", "Атаки"], ["spells", "Магия"],
+  ["main", "Лист"], ["skills", "Навыки"], ["attacks", "Атаки"], ["kin", "Импульсы"], ["spells", "Магия"],
   ["feats", "Черты"], ["gear", "Вещи"], ["history", "История"], ["combat", "Бой"], ["party", "Группа"], ["chars", "⚙"],
 ];
 
@@ -510,9 +513,10 @@ function render() {
   const rec = activeRec();
   const c = sheetOf(rec);
   const scroll = document.querySelector(".content")?.scrollTop || 0;
-  const sheetTabs = new Set(["main", "skills", "attacks", "spells", "feats", "gear", "history"]);
+  const sheetTabs = new Set(["main", "skills", "attacks", "kin", "spells", "feats", "gear", "history"]);
   if (sheetTabs.has(ui.tab) && !c) ui.tab = rec ? "main" : "chars";
   const tabs = TABS.filter(([k]) => c || !sheetTabs.has(k))
+    .filter(([k]) => k !== "kin" || (c && isKineticist(c)))
     .filter(([k]) => k !== "spells" || (c && (c.casters.length || c.focus.length)))
     .map(([k, l]) => `<button class="tab ${ui.tab === k ? "on" : ""}" data-tab="${k}" ${k === "chars" ? `title="Персонажи"` : ""}>${l}</button>`)
     .join("");
@@ -524,6 +528,7 @@ function render() {
   else if (!c) body = renderWaiting(rec);
   else if (ui.tab === "skills") body = renderSkills(c);
   else if (ui.tab === "attacks") body = renderAttacks(c, rec);
+  else if (ui.tab === "kin") body = renderKin(c, rec);
   else if (ui.tab === "spells") body = renderSpells(c, rec.st);
   else if (ui.tab === "feats") body = renderFeats(c, rec);
   else if (ui.tab === "history") body = renderHistory(rec);
@@ -775,6 +780,130 @@ function renderSkills(c) {
     )
     .join("");
   return `<input class="filter" id="skillFilter" placeholder="Поиск навыка…" value="${esc(ui.skillFilter)}"/>${rows}`;
+}
+
+// ---------- кинетик: стихийный выстрел и импульсы ----------
+let impulseTable = null;
+let impulseLoading = null;
+function impulseData() {
+  if (!impulseTable && !impulseLoading) {
+    impulseLoading = import("./impulses.json").then((m) => { impulseTable = m.default; render(); })
+      .catch((e) => notify("Не удалось загрузить импульсы: " + e.message, "ERROR"));
+  }
+  return impulseTable;
+}
+
+function kinInfo(rec, c) {
+  const list = characterImpulses(c, impulseData() || {});
+  const auto = detectElements(c, list);
+  const els = rec.st.kinEl?.length ? rec.st.kinEl : auto;
+  const base = charOf(rec);
+  const pen = penalties(rec.st.conds, { kind: "attack", ability: "con" });
+  const att = attenuator(base);
+  return { list, auto, els, att, atk: base.classDC - 10 + att + pen.total, penNote: pen.total ? condDescribe(pen.parts) : "", dc: c.classDC };
+}
+
+function renderKin(c, rec) {
+  const k = kinInfo(rec, c);
+  const rid = esc(rec.id);
+  const can = canEditConds(rec);
+  const aura = !!rec.st.aura;
+  const b = { el: k.els[0], type: null, melee: false, two: false, ...ui.blast?.[rec.id] };
+  if (!k.els.includes(b.el)) b.el = k.els[0];
+  const E = ELEMENTS[b.el];
+  if (E && !E.types.includes(b.type)) b.type = E.types[0];
+  const elChips = Object.entries(ELEMENTS).map(([key, e]) =>
+    `<button class="chip ${k.els.includes(key) ? "on" : ""}" data-kin-el="${key}" data-rec="${rid}" ${can ? "" : "disabled"}>${e.ru}</button>`).join("");
+  const head = `<div class="card">
+    <div class="title-row"><b>Кинетическая аура</b>
+      <button class="mini ${aura ? "on" : ""}" data-action="kin-aura" data-rec="${rid}" ${can ? "" : "disabled"}
+        title="«Направить стихии» включает ауру; перегрузка, потеря сознания или «Отпустить» — выключают">${aura ? "● активна" : "○ неактивна — Направить стихии"}</button></div>
+    <div class="pills"><span class="pill" title="Телосложение + владение КС класса${k.att ? ` + ${k.att} аттенюатор врат` : ""}">Атака импульсом ${fmtMod(k.atk)}</span>
+      <span class="pill">КС импульсов ${k.dc}</span>${k.att ? `<span class="pill">аттенюатор +${k.att}</span>` : ""}</div>
+    <div class="chips">${elChips}${rec.st.kinEl?.length && can ? `<button class="mini" data-action="kin-el-reset" data-rec="${rid}" title="Определить по билду">↺</button>` : ""}</div>
+    <div class="muted small">${rec.st.kinEl?.length ? "Стихии заданы вручную." : k.auto.length ? "Стихии определены по билду — нажмите, чтобы поправить." : "Не удалось определить стихии по билду — отметьте их."}</div>
+  </div>`;
+  let blast = "";
+  if (E) {
+    const dice = blastDice(c.level);
+    let bonus = 0;
+    const notes = [];
+    if (b.melee) {
+      const dp = penalties(rec.st.conds, { kind: "damage", ability: "str" }).total;
+      bonus += c.abil.str + dp;
+      notes.push(`Сила ${fmtMod(c.abil.str)}`);
+    }
+    if (b.two) { bonus += c.abil.con; notes.push(`2 действия: Телосложение ${fmtMod(c.abil.con)}`); }
+    const formula = `${dice}d${E.die}${bonus ? (bonus > 0 ? "+" : "") + bonus : ""}`;
+    const opt = (o, v, label, on) => `<button class="chip ${on ? "on" : ""}" data-blast="${rid}|${o}|${v}">${label}</button>`;
+    const label = `Стихийный выстрел (${E.ru}${b.melee ? ", ближний" : ""})`;
+    blast = `<div class="card weapon"><div class="wname">Стихийный выстрел <span class="muted">${b.two ? "◆◆" : "◆"}</span></div>
+      <div class="chips">${k.els.map((e) => opt("el", e, ELEMENTS[e].ru, e === b.el)).join("")}</div>
+      <div class="chips">${E.types.map((t) => opt("type", t, dmgRu(t), t === b.type)).join("")}
+        ${opt("melee", "0", `Дальний (${E.range} фт)`, !b.melee)}${opt("melee", "1", "Ближний", b.melee)}
+        ${opt("two", "0", "1 действие", !b.two)}${opt("two", "1", "2 действия", b.two)}</div>
+      <div class="wrow">
+        ${[0, -5, -10].map((p, n) => `<button data-roll="${esc(label)}: атака${n ? ` (${n + 1}-я)` : ""}" data-mod="${k.atk + p}"
+          ${k.penNote ? `data-xnote="${esc(k.penNote)}"` : ""}>${fmtMod(k.atk + p)}</button>`).join("")}
+        <button class="dmg" data-kroll="${esc(formula)}" data-kname="${esc(label)}" data-ktype="${esc(b.type)}" data-knote="${esc(notes.join(", "))}">${esc(formula)} ${esc(dmgRu(b.type))}</button>
+        <button class="dmg crit" data-kroll="${esc(formula)}" data-kname="${esc(label)}" data-ktype="${esc(b.type)}" data-knote="${esc(notes.join(", "))}" data-crit="1" title="Критическое попадание">×2</button>
+      </div>
+      <div class="muted small">${dice}d${E.die} (растёт на 5, 9, 13, 17 ур.)${notes.length ? " · " + esc(notes.join(", ")) : ""}${aura ? "" : " · ⚠ аура неактивна: сначала «Направить стихии» (можно с выстрелом в 1 действие)"}</div>
+    </div>`;
+  }
+  if (!impulseTable) return head + blast + `<p class="muted">Загружаю импульсы…</p>`;
+  const imps = k.list.map((imp) => renderImpulse(imp, c, rec, k)).join("")
+    || `<p class="muted">Импульсы в билде не найдены.</p>`;
+  return head + blast + `<div class="wname" style="margin:8px 2px">Импульсы</div>` + imps +
+    `<p class="muted small">Описания — из открытых данных системы PF2e для Foundry VTT (на английском); урон уже посчитан для ${c.level} уровня.</p>`;
+}
+
+function renderImpulseText(d, imp, c, k) {
+  return d.split(/(\{\{[DCT]:[^}]*\}\})/).map((part) => {
+    const m = /^\{\{([DCT]):([^}]*)\}\}$/.exec(part);
+    if (!m) return esc(part).replace(/\n/g, "<br>");
+    const [, kind, body] = m;
+    if (kind === "D") {
+      return body.split(";").map((p) => {
+        const [expr, type = "untyped"] = p.split("#");
+        let f;
+        try { f = evalFormula(expr, c.level); } catch { return esc(expr); }
+        return `<button class="mini dmgtok" data-kroll="${esc(f)}" data-kname="${esc(imp.name)}" data-ktype="${esc(type)}">🎲 ${esc(f)} ${esc(dmgRu(type))}</button>`;
+      }).join(" + ");
+    }
+    if (kind === "C") {
+      const [save, basic, dc] = body.split(":");
+      const isBasic = basic === "basic";
+      const fixed = isBasic ? dc : basic;
+      return `<b>${isBasic ? "базовый " : ""}спасбросок ${SAVE_RU[save] || esc(save)} (КС ${esc(fixed || k.dc)})</b>`;
+    }
+    const [shape, dist] = body.split(":");
+    return `<b>${esc(dist)}-foot ${esc(shape)}</b>`;
+  }).join("");
+}
+
+function renderImpulse(imp, c, rec, k) {
+  const els = imp.e.map((e) => ELEMENTS[e]?.ru || e).join(", ");
+  const traits = imp.t.map((t) => `<span class="trait" ${t === "overflow" ? `title="После использования кинетическая аура гаснет"` : ""}>${esc(TRAIT_RU[t] || t)}</span>`).join("");
+  const attack = /impulse attack/i.test(imp.d)
+    ? `<div class="wrow">${[0, -5, -10].map((p, n) => `<button data-roll="${esc(imp.name)}: атака импульсом${n ? ` (${n + 1}-я)` : ""}" data-mod="${k.atk + p}"
+        ${k.penNote ? `data-xnote="${esc(k.penNote)}"` : ""}>${fmtMod(k.atk + p)}</button>`).join("")}</div>`
+    : "";
+  const over = imp.t.includes("overflow") && canEditConds(rec)
+    ? `<button class="mini" data-overflow="${esc(imp.name)}" data-rec="${esc(rec.id)}" title="Отметить использование: аура гаснет">Использовать (аура гаснет)</button>`
+    : "";
+  const open = ui.kinOpen?.[imp.name];
+  // Кратко, пока описание свёрнуто: все броски урона и спасброски из текста
+  const quick = (imp.d.match(/\{\{[DC]:[^}]*\}\}/g) || []).map((t) => renderImpulseText(t, imp, c, k)).join(" ");
+  return `<div class="card impulse">
+    <div class="title-row"><div><a href="${aon(imp.name)}" target="_blank" rel="noopener"><b>${esc(imp.name)}</b></a>
+      <span class="act-g">${actionsGlyph(imp.a)}</span></div><span class="muted small">${esc(els)} · ${imp.l} ур.</span></div>
+    <div class="traits">${traits}</div>
+    ${attack}
+    ${open ? "" : quick ? `<div class="imp-quick">${quick}</div>` : ""}
+    <div class="imp-text ${open ? "open" : ""}">${renderImpulseText(imp.d, imp, c, k)}</div>
+    <div class="row-actions"><button class="mini" data-kin-open="${esc(imp.name)}">${open ? "Свернуть" : "Подробнее"}</button>${over}</div>
+  </div>`;
 }
 
 // ---------- оружие и признаки ----------
@@ -1837,6 +1966,30 @@ app.addEventListener("click", (ev) => {
   if (d.invD) return invChange(d.rec, d.inv, Number(d.invD), !!d.use);
   if (d.invDel) return invDelete(d.rec, d.invDel);
   if (d.dmg !== undefined) return rollWeaponDamage(Number(d.dmg), !!d.crit);
+  if (d.kroll) {
+    const notes = d.knote ? [d.knote] : [];
+    return rollDamage(d.kname, d.kroll, [], !!d.crit, { type: dmgRu(d.ktype), notes });
+  }
+  if (d.blast) {
+    const [rid, o, v] = d.blast.split("|");
+    const cur = ui.blast?.[rid] || {};
+    ui.blast = { ...ui.blast, [rid]: { ...cur, [o]: o === "melee" || o === "two" ? v === "1" : v } };
+    return render();
+  }
+  if (d.kinEl) {
+    const rec = roster[d.rec];
+    const c = rec && charOf(rec);
+    if (!c) return;
+    const cur = kinInfo(rec, c).els;
+    const next = cur.includes(d.kinEl) ? cur.filter((e) => e !== d.kinEl) : [...cur, d.kinEl];
+    return updateRec(d.rec, (s) => { s.kinEl = next; }, `Стихии кинетика: ${next.map((e) => ELEMENTS[e].ru).join(", ") || "нет"}`);
+  }
+  if (d.kinOpen) { ui.kinOpen = { ...ui.kinOpen, [d.kinOpen]: !ui.kinOpen?.[d.kinOpen] }; return render(); }
+  if (d.overflow) {
+    const rec = roster[d.rec];
+    updateRec(d.rec, (s) => { s.aura = false; }, `Импульс «${d.overflow}» (перегрузка): аура погасла`);
+    return sendRollFor(rec, `${rec.name}: «${d.overflow}» — перегрузка, кинетическая аура гаснет`);
+  }
   if (d.wopt) {
     const [k, opt] = d.wopt.split("|");
     ui.wopt = { ...ui.wopt, [k]: { ...ui.wopt?.[k], [opt]: !ui.wopt?.[k]?.[opt] } };
@@ -1920,6 +2073,13 @@ app.addEventListener("click", (ev) => {
       }, `Состояние: продолжительный урон ${val}`);
     }
     case "end-turn": return endTurn(d.rec);
+    case "kin-aura": {
+      const rec = roster[d.rec];
+      const on = !rec.st.aura;
+      updateRec(d.rec, (s) => { s.aura = on; }, on ? "Направить стихии: аура активна" : "Кинетическая аура погашена");
+      return sendRollFor(rec, on ? `${rec.name}: Направить стихии — кинетическая аура активна` : `${rec.name}: кинетическая аура погашена`);
+    }
+    case "kin-el-reset": return updateRec(d.rec, (s) => { delete s.kinEl; }, "Стихии кинетика: по билду");
     case "wt-save": case "wt-reset": {
       const rec = activeRec();
       const w = activeChar()?.weapons[Number(d.w)];
