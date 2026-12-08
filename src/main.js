@@ -201,15 +201,25 @@ function summaryOf(c) {
   };
 }
 
-function addCharacter(raw, pbId, carry) {
+function addCharacter(raw, pbId, carry, forceId) {
   const build = parseBuild(raw);
   const c = computeCharacter(build);
-  let id = pbId ? "pb" + pbId : carry?.id;
-  if (!id) {
-    // Импорт файлом/текстом: тот же персонаж по имени — это обновление, а не новый персонаж
-    const same = Object.values(roster).find((r) => r.name === c.name && canSee(r));
-    if (same && confirm(`В комнате уже есть «${c.name}». Обновить его (прогресс и история сохранятся)?`)) id = same.id;
-    else id = "c" + Date.now();
+  let id = forceId || (pbId ? "pb" + pbId : carry?.id);
+  if (!forceId) {
+    // Тот же номер экспорта Pathbuilder, но другой персонаж — заводим нового, а не заменяем
+    if (pbId && roster[id] && roster[id].name !== c.name) id = `pb${pbId}-${Date.now().toString(36)}`;
+    if (!id) {
+      // Импорт файлом/текстом: персонаж с таким именем уже есть — спрашиваем, обновить или добавить
+      const same = Object.values(roster).find((r) => r.name === c.name && canSee(r));
+      if (same) {
+        return askConfirm(
+          `В комнате уже есть «${c.name}». Обновить его (прогресс и история сохранятся) или добавить ещё одного?`,
+          "Обновить", () => addCharacter(build, null, carry, same.id),
+          "Добавить нового", () => addCharacter(build, null, carry, "c" + Date.now())
+        );
+      }
+      id = "c" + Date.now();
+    }
   }
   const prev = roster[id];
   const old = getBuild(id);
@@ -275,11 +285,29 @@ function migrateLegacy(id) {
 }
 
 function deleteChar(id) {
-  if (!confirm("Удалить персонажа из комнаты? Прогресс будет потерян.")) return;
-  delete roster[id];
-  removeBuild(id);
-  if (inOBR) OBR.room.setMetadata({ [CHAR_PREFIX + id]: undefined });
+  const rec = roster[id];
+  askConfirm(
+    `Убрать «${rec?.name}» из комнаты?${cloudOn() ? " В облачной базе персонаж и история останутся — его можно вернуть из библиотеки." : " Прогресс будет потерян."}`,
+    "Убрать", () => {
+      delete roster[id];
+      if (!cloudOn()) removeBuild(id);
+      setMeta({ [CHAR_PREFIX + id]: undefined });
+      render();
+    }
+  );
+}
+
+// ---------- подтверждение внутри окна (системные окна в Owlbear могут быть заблокированы) ----------
+function askConfirm(text, yes, onYes, no = "Отмена", onNo = null) {
+  ui.ask = { text, yes, no, onYes, onNo };
   render();
+  document.querySelector(".content")?.scrollTo(0, 0);
+}
+function renderAsk() {
+  if (!ui.ask) return "";
+  return `<div class="card ask"><div>${esc(ui.ask.text)}</div>
+    <div class="row-actions"><button class="primary" data-ask="yes">${esc(ui.ask.yes)}</button>
+    <button data-ask="no">${esc(ui.ask.no)}</button></div></div>`;
 }
 
 // ---------- отрисовка ----------
@@ -316,7 +344,7 @@ function render() {
     ${c ? renderHeader(c, rec.st) : `<div class="header"><div class="title">Pathfinder 2e · Pathbuilder</div>
       <div class="sub">${isGM() ? "Вы ГМ" : esc(ctx.playerName)}</div></div>`}
     <nav class="tabs">${tabs}</nav>
-    <div class="content">${body}</div>
+    <div class="content">${renderAsk()}${body}</div>
     ${renderLog()}`;
   const content = document.querySelector(".content");
   if (content) content.scrollTop = scroll;
@@ -345,7 +373,8 @@ function partyCard(rec) {
   const who = rec.owner ? esc(rec.ownerName || "игрок") : `<i>не выдан</i>`;
   return `<div class="card party">
     <div class="title-row"><div><b>${esc(rec.name)}</b>
-      <span class="muted small">${esc(rec.ancestry)} ${esc(rec.className)} ${rec.level} · ${who}</span></div></div>
+      <span class="muted small">${esc(rec.ancestry)} ${esc(rec.className)} ${rec.level} · ${who}</span></div>
+      ${canSee(rec) && !foreign ? `<button class="mini" data-select="${esc(rec.id)}" title="Открыть лист персонажа">Лист</button>` : ""}</div>
     ${healthHtml(rec)}
     <div class="pills">
       <span class="pill">КБ ${p.ac}</span><span class="pill">Восп ${fmtMod(p.perception)}</span>
@@ -439,13 +468,23 @@ function renderChars() {
     <p class="muted small">Привязка к токену: выберите персонажа, затем правый клик по токену → «Привязать персонажа PF2».</p>`;
 }
 
+/** Переключатель персонажей в шапке (если их больше одного) */
+function renderSwitcher(c) {
+  const list = visible();
+  const cur = activeRec()?.id;
+  if (list.length < 2) return `<div class="title">${esc(c.name)}</div>`;
+  return `<select class="switcher title" data-switch title="Переключить персонажа">${list
+    .map((r) => `<option value="${esc(r.id)}" ${r.id === cur ? "selected" : ""}>${esc(r.name)}${isGM() && r.owner ? ` · ${esc(r.ownerName || "игрок")}` : ""}</option>`)
+    .join("")}</select>`;
+}
+
 function renderHeader(c, e) {
   const pct = Math.max(0, Math.min(100, (e.hp / c.hpMax) * 100));
   return `
   <div class="header">
     <div class="title-row">
       <div>
-        <div class="title">${esc(c.name)}</div>
+        ${renderSwitcher(c)}
         <div class="sub">${esc(c.ancestry)} ${esc(c.className)} ${c.level} ур.</div>
       </div>
       <label class="secret" title="Броски будут видны только ГМ">
@@ -918,6 +957,12 @@ app.addEventListener("click", (ev) => {
   if (!t) return;
   const d = t.dataset;
 
+  if (d.ask) {
+    const a = ui.ask;
+    ui.ask = null;
+    render();
+    return (d.ask === "yes" ? a?.onYes : a?.onNo)?.();
+  }
   if (d.tab) { ui.tab = d.tab; return render(); }
   if (d.roll !== undefined && d.mod !== undefined) return rollCheck(d.roll, Number(d.mod));
   if (d.dmg !== undefined) {
@@ -984,13 +1029,13 @@ app.addEventListener("click", (ev) => {
       return saveSettings({ ...settings, freeArchetype: t.checked });
     case "cloud-save": return cloudSave();
     case "cloud-off":
-      if (!confirm("Отключить облачную базу в этой комнате? Данные в самой базе останутся.")) return;
-      return saveSettings({ ...settings, cloud: null });
+      return askConfirm("Отключить облачную базу в этой комнате? Данные в самой базе останутся.", "Отключить",
+        () => saveSettings({ ...settings, cloud: null }));
     case "cloud-export": return cloudExport();
     case "lib-load": return loadLibrary();
     case "new-session": {
-      if (!confirm(`Начать сессию №${session.n + 1}? Счётчики удачи обнулятся (история бросков сохранится).`)) return;
-      return setMeta({ [SESSION_KEY]: { n: session.n + 1, started: Date.now() } }).then(render);
+      return askConfirm(`Начать сессию №${session.n + 1}? Счётчики удачи обнулятся (история бросков сохранится).`, "Начать",
+        () => setMeta({ [SESSION_KEY]: { n: session.n + 1, started: Date.now() } }).then(render));
     }
     case "import-text":
       try { addCharacter(document.getElementById("pbText").value); }
@@ -1020,6 +1065,11 @@ app.addEventListener("input", (ev) => {
 
 app.addEventListener("change", async (ev) => {
   const t = ev.target;
+  if ("switch" in t.dataset) {
+    setActive(t.value);
+    ui.hist = null;
+    return render();
+  }
   if (t.dataset.owner) {
     const rec = structuredClone(roster[t.dataset.owner]);
     rec.owner = t.value || null;
