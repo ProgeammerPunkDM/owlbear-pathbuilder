@@ -21,6 +21,7 @@ import {
   SETTINGS_KEY, SESSION_KEY, STATS_PREFIX, newId, COMBAT_KEY,
 } from "./shared.js";
 import { combatants, startTurnActions, condText } from "./combat.js";
+import { INSTINCTS, canRage, detectInstinct, rageDamage, rageTemp, rageSelfDamage, isRangedWeapon, rageFeatures } from "./barbarian.js";
 
 // ?token=<id> — окно открыто из контекстного меню токена
 const TOKEN_ID = new URLSearchParams(location.search).get("token");
@@ -64,7 +65,7 @@ function charOf(rec) {
   return c;
 }
 /** Лист с учётом состояний (все числа уже со штрафами) */
-const sheetOf = (rec) => kinAdjust(applyConditions(charOf(rec), rec?.st?.conds), rec);
+const sheetOf = (rec) => rageAdjust(kinAdjust(applyConditions(charOf(rec), rec?.st?.conds), rec), rec);
 const activeChar = () => sheetOf(activeRec());
 
 // ---------- метаданные комнаты ----------
@@ -540,7 +541,7 @@ function render() {
   app.innerHTML = `
     ${c ? renderHeader(c, rec.st) : `<div class="header"><div class="title">Pathfinder 2e · Pathbuilder</div>
       <div class="sub">${isGM() ? "Вы ГМ" : esc(ctx.playerName)}</div></div>`}
-    ${c && sheetTabs.has(ui.tab) ? renderActions(rec, true) + renderCondBar(rec, "sheet") : ""}
+    ${c && sheetTabs.has(ui.tab) ? renderActions(rec, true) + renderCondBar(rec, "sheet") + renderRage(c, rec) : ""}
     <nav class="tabs">${tabs}</nav>
     <div class="content">${renderAsk()}${body}</div>
     ${renderLog()}${renderRefSheet()}`;
@@ -596,6 +597,7 @@ function partyCard(rec) {
       <span class="pill">КБ ${p.ac}</span><span class="pill">Восп ${fmtMod(p.perception)}</span>
       <span class="pill">Стк ${fmtMod(p.fort)}</span><span class="pill">Реа ${fmtMod(p.ref)}</span><span class="pill">Вол ${fmtMod(p.will)}</span>
       <span class="pill">КС ${p.classDC}</span><span class="pill">${p.speed} фт</span><span class="pill">Героя: ${rec.st.hero ?? 1}</span>
+      ${rec.st.rage ? `<span class="pill rage-pill">🔥 ярость</span>` : ""}
     </div>${renderCondBar(rec, "party")}${luckHtml(rec.id)}</div>`;
 }
 
@@ -813,6 +815,103 @@ function kinInfo(rec, c) {
     infusions: ["Weapon Infusion", "Two-Element Infusion", "Chain Infusion"].filter(has),
     atk: base.classDC - 10 + att + pen.total, penNote: pen.total ? condDescribe(pen.parts) : "", dc: c.classDC,
   };
+}
+
+// ---------- варвар: ярость ----------
+const instinctOf = (c, rec) => rec?.st?.instinct || detectInstinct(c);
+const RAGE_ROUNDS = 10; // 1 минута
+
+/** Пока персонаж в ярости: доп. урон ближних Ударов, скорость */
+function rageAdjust(c, rec) {
+  const r = rec?.st?.rage;
+  if (!c || !r || !canRage(c)) return c;
+  const inst = instinctOf(c, rec);
+  const { n, type } = rageDamage(c, inst, r.opt);
+  const notes = { ...c.notes };
+  const weapons = c.weapons.map((w) => {
+    const tr = weaponTraits(rec, w);
+    if (isRangedWeapon(w, tr)) return w;
+    const agile = !!traitMap(parseTraits(tr)).agile;
+    const x = agile ? Math.floor(n / 2) : n;
+    if (!x) return w;
+    return { ...w, extra: [...w.extra, `${x} ярость${type ? ` (${type})` : ""}`] };
+  });
+  let speed = c.speed;
+  if (/furious footfalls/i.test((c.specials || []).join("|"))) speed += 5;
+  if (r.opt && INSTINCTS[inst]?.speed) speed += INSTINCTS[inst].speed;
+  return { ...c, weapons, speed, notes, raging: true };
+}
+
+function startRage(id) {
+  const rec = roster[id];
+  const c = charOf(rec);
+  if (!rec || !c) return;
+  if (rec.st.rage) return notify("Уже в ярости", "WARNING");
+  if (expand(rec.st.conds || {}).fatigued) return notify("Нельзя впасть в ярость: персонаж утомлён", "ERROR");
+  const inst = instinctOf(c, rec);
+  const cd = rec.st.rageCd;
+  const lock = cd && combat && cd.enc === combat.id && (combat.round || 0) - cd.round < RAGE_ROUNDS;
+  const n = lock ? 0 : rageTemp(c);
+  const opt = !!INSTINCTS[inst]?.opt && !!ui.rageOpt?.[id];
+  let gained = 0;
+  updateRec(id, (s) => {
+    if (n > (s.temp || 0)) { gained = n; s.temp = n; }
+    s.rage = { enc: combat?.id || null, round: combat?.round || 0, opt, temp: gained };
+  }, () => `Ярость${gained ? `: +${gained} временных ОЗ` : lock ? " (врем. ОЗ ещё недоступны — прошло меньше минуты)" : ""}`);
+  const { n: dmg, type } = rageDamage(c, inst, opt);
+  const optName = opt ? ` — ${INSTINCTS[inst].opt}` : "";
+  sendRollFor(rec, `🔥 ${rec.name} впадает в ярость${optName}! ${gained ? `+${gained} врем. ОЗ, ` : lock ? "без врем. ОЗ (не прошла минута), " : ""}+${dmg} урона ближним Ударам${type ? ` (${type})` : ""}, нельзя действия «концентрация» (кроме ярости и Поиска)`, "WARNING");
+}
+
+function endRage(id, why) {
+  const rec = roster[id];
+  if (!rec?.st?.rage) return;
+  updateRec(id, (s) => {
+    if (s.rage.temp && s.temp) s.temp = 0;
+    s.rageCd = { enc: s.rage.enc, round: combat?.round || 0 };
+    delete s.rage;
+  }, `Ярость закончилась${why ? ` (${why})` : ""}`);
+  sendRollFor(rec, `${rec.name}: ярость закончилась${why ? ` — ${why}` : ""}. Временные ОЗ ярости потеряны, новые можно получить через 1 минуту`);
+}
+
+function renderRage(c, rec) {
+  if (!canRage(c)) return "";
+  const can = canEditConds(rec);
+  const rid = esc(rec.id);
+  const dis = can ? "" : "disabled";
+  const r = rec.st.rage;
+  const inst = instinctOf(c, rec);
+  const I = INSTINCTS[inst];
+  const detected = detectInstinct(c);
+  const optOn = r ? r.opt : !!ui.rageOpt?.[rec.id];
+  const { n, type } = rageDamage(c, inst, optOn);
+  const instChips = !detected
+    ? `<div class="chips"><span class="muted small">Инстинкт:</span>${Object.entries(INSTINCTS).map(([k, v]) =>
+        `<button class="chip ${inst === k ? "on" : ""}" data-rage-inst="${k}" data-rec="${rid}" ${dis}>${esc(v.ru)}</button>`).join("")}</div>`
+    : "";
+  const optChip = I?.opt
+    ? `<button class="chip ${optOn ? "on" : ""}" data-action="rage-opt" data-rec="${rid}" ${dis || (r ? "disabled" : "")}
+        title="Выбирается в момент Ярости">${esc(I.opt)}</button>` : "";
+  const left = r && combat && r.enc === combat.id && combat.round ? Math.max(0, RAGE_ROUNDS - (combat.round - r.round)) : null;
+  const feats = rageFeatures(c, inst);
+  const self = r?.opt ? rageSelfDamage(c, inst) : 0;
+  const cd = rec.st.rageCd;
+  const lock = !r && cd && combat && cd.enc === combat.id && (combat.round || 0) - cd.round < RAGE_ROUNDS;
+  return `<div class="card rage ${r ? "on" : ""}">
+    <div class="title-row"><div>
+      ${r
+        ? `<b>🔥 В ярости</b>${left !== null ? ` <span class="muted small">· осталось раундов: ${left}</span>` : ""}`
+        : `${refBtn("Rage", { kind: "action", label: "Ярость" })} <span class="muted small">◆ · врем. ОЗ ${lock ? "через минуту" : rageTemp(c)}</span>`}
+      ${detected ? ` <span class="muted small">· инстинкт: ${esc(I?.ru || detected)}</span>` : ""}
+    </div>
+    ${r
+      ? `<button class="mini" data-action="rage-end" data-rec="${rid}" ${dis} title="Ярость заканчивается сама: через 1 минуту, при потере сознания или в конце боя. Добровольно прекратить её нельзя.">Закончилась</button>`
+      : `<button class="danger" data-action="rage-start" data-rec="${rid}" ${dis} title="Требование: не утомлены и не в ярости">🔥 Ярость</button>`}
+    </div>
+    ${instChips}${optChip ? `<div class="chips">${optChip}</div>` : ""}
+    <div class="muted small">+${n} урона ближним Ударам${type ? ` (${type})` : ""} (½ с быстрым оружием)${self ? ` · в конце хода ${self} урона себе` : ""}
+      · нельзя действия с признаком «концентрация», кроме ярости и Поиска${feats.length ? ` · ${esc(feats.join(" · "))}` : ""}</div>
+  </div>`;
 }
 
 /** Узел навыка: пока аура активна, +1/+2/+3 статуса к навыку */
@@ -1511,6 +1610,8 @@ function addNpc() {
 
 /** Начало хода персонажа: действия с учётом Ошеломлён/Замедлен/Ускорен, реакция возвращается */
 function startTurn(id) {
+  const rr = roster[id]?.st?.rage;
+  if (rr && rr.enc === combat?.id && (combat.round || 0) - rr.round >= RAGE_ROUNDS) endRage(id, "прошла минута");
   updateRec(id, (s) => {
     s.conds ||= {};
     const a = startTurnActions(s.conds);
@@ -1800,6 +1901,12 @@ function applyDamage(s, rec, n) {
   if (s.hp === 0 && rest > 0) {
     if (!s.conds.dying) {
       s.conds.dying = 1 + (s.conds.wounded || 0);
+      if (s.rage) {
+        if (s.rage.temp) s.temp = 0;
+        s.rageCd = { enc: s.rage.enc, round: combat?.round || 0 };
+        delete s.rage;
+        notify(`${rec.name}: ярость закончилась (без сознания)`, "WARNING");
+      }
       notify(`${rec.name}: 0 ОЗ — без сознания, «При смерти ${s.conds.dying}»`, "ERROR");
     } else {
       s.conds.dying += 1; // урон по умирающему
@@ -1872,6 +1979,11 @@ function endTurn(id) {
         if (!ended) keep.push(part);
       }
       if (keep.length) s.conds.persistent = keep.join(", "); else delete s.conds.persistent;
+    }
+    if (s.rage?.opt) {
+      const c = charOf(rec);
+      const self = c ? rageSelfDamage(c, instinctOf(c, rec)) : 0;
+      if (self) { applyDamage(s, rec, self); lines.push(`гниющая ярость: ${self} урона себе`); }
     }
   }, () => (lines.length ? `Конец хода: ${lines.join("; ")}` : null));
   if (lines.length) sendRollFor(rec, `${rec.name}: конец хода — ${lines.join("; ")}`);
@@ -2252,6 +2364,11 @@ app.addEventListener("click", (ev) => {
     ui.blast = { ...ui.blast, [rid]: { ...cur, [o]: ["melee", "two", "sit"].includes(o) ? v === "1" : v || null } };
     return render();
   }
+  if (d.rageInst) {
+    const cur = roster[d.rec]?.st?.instinct;
+    return updateRec(d.rec, (s) => { if (cur === d.rageInst) delete s.instinct; else s.instinct = d.rageInst; },
+      `Инстинкт варвара: ${cur === d.rageInst ? "не выбран" : INSTINCTS[d.rageInst].ru}`);
+  }
   if (d.kinEl) {
     const rec = roster[d.rec];
     const c = rec && charOf(rec);
@@ -2363,6 +2480,9 @@ app.addEventListener("click", (ev) => {
       updateRec(d.rec, (s) => { s.temp = Math.max(s.temp || 0, n); }, `Узел дерева: временные ОЗ ${n}`);
       return sendRollFor(rec, `${rec.name}: узел дерева — ${n} временных ОЗ до начала следующего хода`);
     }
+    case "rage-start": return startRage(d.rec);
+    case "rage-end": return endRage(d.rec);
+    case "rage-opt": ui.rageOpt = { ...ui.rageOpt, [d.rec]: !ui.rageOpt?.[d.rec] }; return render();
     case "kin-el-reset": return updateRec(d.rec, (s) => { delete s.kinEl; }, "Стихии кинетика: по билду");
     case "wt-save": case "wt-reset": {
       const rec = activeRec();
@@ -2378,7 +2498,10 @@ app.addEventListener("click", (ev) => {
     case "combat-start": return startCombat();
     case "combat-next": return nextTurn();
     case "combat-end":
-      return askConfirm("Завершить бой? Порядок инициативы будет очищен.", "Завершить", () => setCombat(null));
+      return askConfirm("Завершить бой? Порядок инициативы будет очищен.", "Завершить", () => {
+        for (const r of Object.values(roster)) if (r.st?.rage) endRage(r.id, "бой окончен");
+        return setCombat(null);
+      });
     case "npc-add": return addNpc();
     case "cb-add-char": {
       const id = document.getElementById("cbAddChar")?.value;

@@ -96,7 +96,7 @@ export async function lookup(name) {
 /** Выбор записи: сначала нужного вида, потом любая */
 export function pick(entries, kind) {
   if (!entries?.length) return null;
-  const order = { feat: ["feat", "feature", "action"], spell: ["spell"], item: ["item"], feature: ["feature", "feat", "action"] }[kind] || [];
+  const order = { feat: ["feat", "feature", "action"], spell: ["spell"], item: ["item"], feature: ["feature", "feat", "action"], action: ["action", "feat", "feature"] }[kind] || [];
   for (const k of order) { const e = entries.find((x) => x.k === k); if (e) return e; }
   return entries[0];
 }

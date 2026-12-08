@@ -43,7 +43,7 @@ export function rollFormula(formula) {
 /** Вытаскивает формулу из строки вида "1d6 Fire" -> "1d6" */
 export function leadingFormula(str) {
   const m = String(str).match(/^\s*([\dd+\-\s]+?)(?=\s+[a-zа-я]|$)/i);
-  return m && /d\d/.test(m[1]) ? m[1].trim() : null;
+  return m && /d\d|^\s*\d+\s*$/.test(m[1]) ? m[1].trim() : null;
 }
 
 export const fmtMod = (n) => (n >= 0 ? "+" + n : "−" + Math.abs(n));

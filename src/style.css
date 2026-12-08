@@ -228,3 +228,9 @@ button.ref { background: none; border: none; padding: 0; margin: 0; font: inheri
 .ref-src { margin-top: 8px; }
 .ref-ru { margin-top: 12px; padding-top: 8px; border-top: 1px dashed rgba(255,255,255,.25); }
 .ref-ru-h { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; opacity: .6; margin-bottom: 4px; }
+
+/* Ярость варвара */
+.card.rage { border-left: 3px solid #c0392b; }
+.card.rage.on { background: rgba(192, 57, 43, 0.12); }
+.card.rage .title-row { align-items: center; }
+.rage-pill { background: rgba(192, 57, 43, 0.25); }
