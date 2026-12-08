@@ -131,3 +131,20 @@ button.primary { background: var(--primary); color: var(--primary-contrast); bor
 button.danger { background: #b3261e; color: #fff; border-color: #b3261e; font-weight: 600; }
 button.danger:hover:not(:disabled) { background: #d32f2f; }
 .row-actions.wrap { flex-wrap: wrap; }
+
+.condbar { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.condbar.sheet { padding: 6px 12px 0; }
+.condbar.party { margin-top: 4px; }
+.cond { display: inline-flex; align-items: center; gap: 2px; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600;
+  background: color-mix(in srgb, #e65100 40%, transparent); border: 1px solid color-mix(in srgb, #e65100 70%, transparent); cursor: help; }
+.cond.flag { background: color-mix(in srgb, #7b3fa0 40%, transparent); border-color: color-mix(in srgb, #7b3fa0 70%, transparent); }
+.cond.death { background: color-mix(in srgb, #b71c1c 55%, transparent); border-color: #b71c1c; }
+.cond.persistent { background: color-mix(in srgb, #c62828 35%, transparent); border-color: color-mix(in srgb, #c62828 70%, transparent); }
+.cond.implied { background: transparent; border-style: dashed; border-color: var(--line); font-weight: 400; color: var(--muted); }
+.cond .x { border: 0; background: none; padding: 0 2px; font-size: 12px; line-height: 1; cursor: pointer; color: inherit; }
+.picker { margin: 6px 12px 0; gap: 6px; }
+.picker.party { margin: 6px 0 0; }
+.cgroup { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.cgroup > span { width: 100%; }
+.cpick { font-size: 12px; padding: 3px 8px; border-radius: 999px; }
+.cpick.on { background: var(--chip-hover); border-color: var(--primary); }

@@ -119,6 +119,9 @@ export function computeCharacter(b) {
         ? w.attack
         : abil.str + profBonus(P[w.prof]) + num(w.pot);
     const dmgBonus = num(w.damageBonus);
+    // Какой характеристикой атакует оружие (в экспорте этого нет — выводим из бонуса атаки)
+    const usedMod = attack - profBonus(P[w.prof]) - num(w.pot);
+    const ability = usedMod === abil.dex && abil.dex !== abil.str ? "dex" : "str";
     const die = w.die || "d4";
     let damage = `${dice}${die}`;
     if (dmgBonus) damage += (dmgBonus > 0 ? "+" : "") + dmgBonus;
@@ -131,6 +134,9 @@ export function computeCharacter(b) {
       damageType: w.damageType || "",
       extra,
       runes: [w.pot ? `+${w.pot}` : "", w.str || "", ...(w.runes || [])].filter(Boolean),
+      ability,
+      dmgBonus,
+      dice: `${dice}${die}`,
       qty: num(w.qty, 1),
     };
   });
@@ -156,6 +162,7 @@ export function computeCharacter(b) {
     });
     return {
       name: c.name,
+      ability: ab,
       tradition: c.magicTradition,
       type: c.spellcastingType,
       innate: !!c.innate,
@@ -173,6 +180,7 @@ export function computeCharacter(b) {
       const mod = num(f.abilityBonus, abil[ab] ?? 0);
       focus.push({
         tradition,
+        ability: ab,
         attack: mod + prof + num(f.itemBonus),
         dc: 10 + mod + prof + num(f.itemBonus),
         cantrips: f.focusCantrips || [],

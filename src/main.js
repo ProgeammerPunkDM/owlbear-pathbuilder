@@ -4,6 +4,7 @@ import {
   ABILITIES, SKILLS, PROF_RANKS, PROF_NAMES, parseBuild, computeCharacter, extractPathbuilderId, withExtras, faLevels,
 } from "./pathbuilder.js";
 import { diffBuilds } from "./diff.js";
+import { CONDITIONS, ORDER, expand, penalties, applyConditions, label as condLabel, describe as condDescribe } from "./conditions.js";
 import {
   configure, cloudOn, campaign, testCloud, saveRecCloud, saveBuildCloud, addVersionCloud, addEventCloud,
   listEventsCloud, listCharsCloud, getBuildCloud, exportCloud, adminStatus, adminVerify, adminSetPassword, deleteCharCloud, clearHistoryCloud,
@@ -55,7 +56,9 @@ function charOf(rec) {
   computed.set(rec.id, { key, c });
   return c;
 }
-const activeChar = () => charOf(activeRec());
+/** Лист с учётом состояний (все числа уже со штрафами) */
+const sheetOf = (rec) => applyConditions(charOf(rec), rec?.st?.conds);
+const activeChar = () => sheetOf(activeRec());
 
 // ---------- метаданные комнаты ----------
 function readMeta(meta) {
@@ -107,12 +110,17 @@ async function saveRec(rec) {
   }
 }
 function updateState(fn, text, data) {
-  const rec = structuredClone(activeRec());
-  if (!rec) return;
+  return updateRec(activeRec()?.id, fn, text, data);
+}
+/** Изменить прогресс любого персонажа комнаты (для ГМ — и чужого) */
+function updateRec(id, fn, text, data) {
+  if (!roster[id]) return;
+  const rec = structuredClone(roster[id]);
   fn(rec.st, rec);
   saveRec(rec);
   if (typeof text === "function") text = text(rec.st, rec);
   if (text) logEvent("state", text, data, rec);
+  return rec;
 }
 
 // ---------- удача за сессию ----------
@@ -155,6 +163,7 @@ async function sendRoll(text, variant, data) {
 }
 
 function rollCheck(label, mod) {
+  const note = activeChar()?.notes?.[label];
   const c = activeChar();
   const d = rollDie(20);
   let tag = "", variant = "DEFAULT";
@@ -162,7 +171,7 @@ function rollCheck(label, mod) {
   if (d === 1) { tag = " — нат. 1"; variant = "ERROR"; }
   const rec = activeRec();
   if (rec) addStats(rec.id, (s) => { s.n++; s.sum += d; if (d === 20) s.n20++; if (d === 1) s.n1++; });
-  sendRoll(`${c?.name ?? ctx.playerName}: ${label} — 🎲${d} ${fmtMod(mod)} = ${d + mod}${tag}`, variant,
+  sendRoll(`${c?.name ?? ctx.playerName}: ${label} — 🎲${d} ${fmtMod(mod)} = ${d + mod}${tag}${note ? ` (с учётом: ${note})` : ""}`, variant,
     { label, d20: d, mod, total: d + mod });
 }
 
@@ -189,7 +198,8 @@ function rollDamage(label, formula, extras = [], crit = false) {
   if (crit) total *= 2;
   const rec = activeRec();
   if (rec && diceExp) addStats(rec.id, (s) => { s.ds += diceSum; s.de += diceExp; });
-  sendRoll(`${c?.name ?? ctx.playerName}: урон ${label}${crit ? " (КРИТ ×2)" : ""} — ${total}  [${bits.join(" + ")}]`,
+  const dnote = c?.notes?.[`урон ${label}`];
+  sendRoll(`${c?.name ?? ctx.playerName}: урон ${label}${crit ? " (КРИТ ×2)" : ""} — ${total}  [${bits.join(" + ")}]${dnote ? ` (с учётом: ${dnote})` : ""}`,
     crit ? "WARNING" : "DEFAULT", { label: "урон " + label, total, crit, diceSum, diceExp });
 }
 
@@ -460,7 +470,7 @@ const TABS = [
 function render() {
   if (foreign) return renderForeign();
   const rec = activeRec();
-  const c = charOf(rec);
+  const c = sheetOf(rec);
   const scroll = document.querySelector(".content")?.scrollTop || 0;
   const sheetTabs = new Set(["main", "skills", "attacks", "spells", "feats", "gear", "history"]);
   if (sheetTabs.has(ui.tab) && !c) ui.tab = rec ? "main" : "chars";
@@ -484,6 +494,7 @@ function render() {
   app.innerHTML = `
     ${c ? renderHeader(c, rec.st) : `<div class="header"><div class="title">Pathfinder 2e · Pathbuilder</div>
       <div class="sub">${isGM() ? "Вы ГМ" : esc(ctx.playerName)}</div></div>`}
+    ${c && sheetTabs.has(ui.tab) ? renderCondBar(rec, "sheet") : ""}
     <nav class="tabs">${tabs}</nav>
     <div class="content">${renderAsk()}${body}</div>
     ${renderLog()}`;
@@ -499,7 +510,7 @@ function renderWaiting(rec) {
 }
 
 function healthHtml(rec) {
-  const max = rec.sum.hpMax;
+  const max = effSummary(rec).hpMax;
   if (canSee(rec)) {
     const pct = Math.max(0, Math.min(100, (rec.st.hp / max) * 100));
     return `<div class="hpbar small"><div class="fill" style="width:${pct}%"></div>
@@ -509,8 +520,23 @@ function healthHtml(rec) {
   return `<div class="state ${s.cls}">${s.label}</div>`;
 }
 
+/** Сводка персонажа с учётом состояний (для группы) */
+function effSummary(rec) {
+  const s = rec.sum, conds = rec.st?.conds;
+  if (!conds || !Object.keys(conds).length) return s;
+  const pen = (kind, ability) => penalties(conds, { kind, ability }).total;
+  const drained = Number(expand(conds).drained) || 0;
+  return {
+    ...s,
+    hpMax: Math.max(1, s.hpMax - rec.level * drained),
+    ac: s.ac + pen("ac", "dex"), perception: s.perception + pen("perception", "wis"),
+    fort: s.fort + pen("save", "con"), ref: s.ref + pen("save", "dex"), will: s.will + pen("save", "wis"),
+    classDC: s.classDC + pen("classdc", null),
+  };
+}
+
 function partyCard(rec) {
-  const p = rec.sum;
+  const p = effSummary(rec);
   const who = rec.owner ? esc(rec.ownerName || "игрок") : `<i>не выдан</i>`;
   return `<div class="card party">
     <div class="title-row"><div><b>${esc(rec.name)}</b>
@@ -521,7 +547,7 @@ function partyCard(rec) {
       <span class="pill">КБ ${p.ac}</span><span class="pill">Восп ${fmtMod(p.perception)}</span>
       <span class="pill">Стк ${fmtMod(p.fort)}</span><span class="pill">Реа ${fmtMod(p.ref)}</span><span class="pill">Вол ${fmtMod(p.will)}</span>
       <span class="pill">КС ${p.classDC}</span><span class="pill">${p.speed} фт</span><span class="pill">Героя: ${rec.st.hero ?? 1}</span>
-    </div>${luckHtml(rec.id)}</div>`;
+    </div>${renderCondBar(rec, "party")}${luckHtml(rec.id)}</div>`;
 }
 
 function renderParty() {
@@ -820,6 +846,176 @@ function renderLog() {
     .join("")}</div>`;
 }
 
+// ---------- состояния ----------
+const canEditConds = (rec) => isGM() || rec?.owner === ctx.playerId;
+
+function renderCondBar(rec, where) {
+  const conds = rec.st?.conds || {};
+  const all = expand(conds);
+  const editable = canEditConds(rec);
+  const keys = ORDER.filter((k) => all[k]);
+  if (!keys.length && (!editable || where === "party" && !isGM())) return "";
+  const chips = keys.map((k) => {
+    const def = CONDITIONS[k];
+    const own = conds[k] !== undefined;
+    const tip = esc(def.desc) + (own ? "" : esc(" (следует из другого состояния)"));
+    if (!own) return `<span class="cond implied" title="${tip}">${esc(condLabel(k, all[k]))}</span>`;
+    const ctrls = editable
+      ? (def.valued ? `<button class="x" data-cond-dec="${k}" data-rec="${esc(rec.id)}" title="Уменьшить">−</button><button class="x" data-cond-inc="${k}" data-rec="${esc(rec.id)}" title="Увеличить">+</button>` : "") +
+        `<button class="x" data-cond-del="${k}" data-rec="${esc(rec.id)}" title="Снять">×</button>`
+      : "";
+    return `<span class="cond ${def.group}" title="${tip}">${esc(condLabel(k, conds[k]))}${ctrls}</span>`;
+  }).join("");
+  const extra = [];
+  if (editable && (conds.frightened || conds.persistent)) extra.push(`<button class="mini" data-action="end-turn" data-rec="${esc(rec.id)}" title="Испуг −1, продолжительный урон и проверка КС 15">Конец хода</button>`);
+  if (editable && conds.dying) extra.push(`<button class="mini danger" data-action="recovery" data-rec="${esc(rec.id)}" title="Чистая проверка КС 10 + «При смерти»">Проверка восстановления</button>`);
+  const add = editable ? `<button class="mini" data-action="cond-pick" data-rec="${esc(rec.id)}">＋ Состояние</button>` : "";
+  const picker = ui.condPick === rec.id + ":" + where ? renderCondPicker(rec, where) : "";
+  return `<div class="condbar ${where}">${chips}${extra.join("")}${add}</div>${picker}`;
+}
+
+function renderCondPicker(rec, where) {
+  const conds = rec.st?.conds || {};
+  const btn = (k) => {
+    const def = CONDITIONS[k];
+    const on = conds[k] !== undefined;
+    return `<button class="cpick ${on ? "on" : ""}" data-cond-add="${k}" data-rec="${esc(rec.id)}" title="${esc(def.desc)}">${esc(def.name)}${def.valued && on ? " " + conds[k] : ""}</button>`;
+  };
+  const group = (g) => ORDER.filter((k) => CONDITIONS[k].group === g).map(btn).join("");
+  return `<div class="card picker ${where}">
+    <div class="title-row"><b>Состояния: ${esc(rec.name)}</b><button class="mini" data-action="cond-pick" data-rec="${esc(rec.id)}">Готово</button></div>
+    <div class="muted small">Наведите на состояние, чтобы прочитать правило. Повторное нажатие на состояние со значением увеличивает его.</div>
+    <div class="cgroup"><span class="muted small">Со значением</span>${group("num")}</div>
+    <div class="cgroup"><span class="muted small">Без значения</span>${group("flag")}</div>
+    <div class="cgroup"><span class="muted small">Смерть</span>${group("death")}</div>
+    <div class="custom"><input id="pers-${esc(rec.id)}" placeholder="Продолжительный урон, напр. 1d6 огонь"/>
+      <button data-action="pers-add" data-rec="${esc(rec.id)}">Добавить</button></div>
+  </div>`;
+}
+
+/** Урон по персонажу с учётом временных ОЗ и перехода в «При смерти» */
+function applyDamage(s, rec, n) {
+  let rest = n;
+  if (s.temp) { const t = Math.min(s.temp, rest); s.temp -= t; rest -= t; }
+  s.hp = Math.max(0, s.hp - rest);
+  s.conds ||= {};
+  if (s.hp === 0 && rest > 0) {
+    if (!s.conds.dying) {
+      s.conds.dying = 1 + (s.conds.wounded || 0);
+      notify(`${rec.name}: 0 ОЗ — без сознания, «При смерти ${s.conds.dying}»`, "ERROR");
+    } else {
+      s.conds.dying += 1; // урон по умирающему
+      notify(`${rec.name}: урон при смерти — «При смерти ${s.conds.dying}»`, "ERROR");
+    }
+    checkDeath(s, rec);
+  }
+}
+function checkDeath(s, rec) {
+  const limit = 4 - (s.conds.doomed || 0);
+  if (s.conds.dying >= limit) notify(`☠ ${rec.name} погибает («При смерти ${s.conds.dying}», предел ${limit})`, "ERROR");
+}
+/** Лечение выводит из «При смерти»: «Ранен» +1 */
+function afterHeal(s) {
+  if (s.hp > 0 && s.conds?.dying) {
+    delete s.conds.dying;
+    s.conds.wounded = (s.conds.wounded || 0) + 1;
+    delete s.conds.unconscious;
+    s.conds.prone = 1; // очнувшись, персонаж остаётся лежать ничком
+  }
+}
+
+function changeCond(id, key, op) {
+  const rec = roster[id];
+  if (!rec || !canEditConds(rec)) return;
+  const def = CONDITIONS[key];
+  let before = rec.st.conds?.[key];
+  updateRec(id, (s) => {
+    s.conds ||= {};
+    const cur = s.conds[key];
+    if (op === "del") delete s.conds[key];
+    else if (!def.valued) s.conds[key] = cur ? cur : 1;
+    else {
+      const next = Math.max(0, (Number(cur) || 0) + (op === "dec" ? -1 : 1));
+      if (next) s.conds[key] = next; else delete s.conds[key];
+      // Истощение: теряются ОЗ = уровень × прирост, максимум уменьшается
+      if (key === "drained" && next > (Number(cur) || 0)) s.hp = Math.max(0, s.hp - rec.level * (next - (Number(cur) || 0)));
+      if (key === "dying" && next) checkDeath(s, rec);
+    }
+    const max = effSummary({ ...rec, st: s }).hpMax;
+    if (s.hp > max) s.hp = max;
+  }, (s) => {
+    const now = s.conds[key];
+    if (now === undefined) return `Состояние снято: ${condLabel(key, before)}`;
+    return before === undefined ? `Состояние: ${condLabel(key, now)}` : `Состояние: ${condLabel(key, before)} → ${now}`;
+  });
+}
+
+function endTurn(id) {
+  const rec = roster[id];
+  if (!rec) return;
+  const lines = [];
+  updateRec(id, (s) => {
+    s.conds ||= {};
+    if (s.conds.frightened) {
+      s.conds.frightened -= 1;
+      lines.push(s.conds.frightened ? `Испуган → ${s.conds.frightened}` : "Испуг прошёл");
+      if (!s.conds.frightened) delete s.conds.frightened;
+    }
+    if (s.conds.persistent) {
+      const keep = [];
+      for (const part of String(s.conds.persistent).split(",").map((x) => x.trim()).filter(Boolean)) {
+        const f = leadingFormula(part);
+        const r = f && rollFormula(f);
+        const dmg = r ? r.total : 0;
+        if (dmg) applyDamage(s, rec, dmg);
+        const flat = rollDie(20);
+        const ended = flat >= 15;
+        lines.push(`${part}: урон ${dmg}${r ? ` (${r.text})` : ""}, проверка 🎲${flat} — ${ended ? "эффект закончился" : "продолжается"}`);
+        if (!ended) keep.push(part);
+      }
+      if (keep.length) s.conds.persistent = keep.join(", "); else delete s.conds.persistent;
+    }
+  }, () => `Конец хода: ${lines.join("; ")}`);
+  if (lines.length) sendRollFor(rec, `${rec.name}: конец хода — ${lines.join("; ")}`);
+}
+
+function recoveryCheck(id) {
+  const rec = roster[id];
+  if (!rec?.st?.conds?.dying) return;
+  const dying = rec.st.conds.dying;
+  const dc = 10 + dying;
+  const d = rollDie(20);
+  let deg = d >= dc + 10 ? 3 : d >= dc ? 2 : d <= dc - 10 ? 0 : 1;
+  if (d === 20) deg = Math.min(3, deg + 1);
+  if (d === 1) deg = Math.max(0, deg - 1);
+  const delta = [2, 1, -1, -2][deg];
+  const names = ["критический провал", "провал", "успех", "критический успех"];
+  let result = "";
+  updateRec(id, (s) => {
+    const next = s.conds.dying + delta;
+    if (next <= 0) {
+      delete s.conds.dying;
+      s.conds.wounded = (s.conds.wounded || 0) + 1;
+      s.conds.unconscious = 1; // стабилизирован, но без сознания при 0 ОЗ
+      result = `стабилизирован (Ранен ${s.conds.wounded}), без сознания`;
+    } else {
+      s.conds.dying = next;
+      result = `При смерти ${next}`;
+      checkDeath(s, rec);
+    }
+  }, () => `Проверка восстановления: 🎲${d} против КС ${dc} — ${names[deg]}, ${result}`);
+  sendRollFor(rec, `${rec.name}: проверка восстановления — 🎲${d} против КС ${dc}: ${names[deg]} → ${result}`, deg >= 2 ? "SUCCESS" : "ERROR");
+}
+
+/** Сообщение о броске от имени конкретного персонажа (в т.ч. когда ГМ действует за него) */
+async function sendRollFor(rec, text, variant = "DEFAULT") {
+  ui.log.unshift({ text, hidden: false });
+  ui.log = ui.log.slice(0, 30);
+  render();
+  await notify(text, variant);
+  if (inOBR) await OBR.broadcast.sendMessage(ROLL_CHANNEL, { text, hidden: false, variant }, { destination: "REMOTE" });
+}
+
 // ---------- вспомогательное ----------
 function skillLabel(key) {
   if (key.startsWith("lore:")) return "Знание: " + key.slice(5);
@@ -1086,12 +1282,9 @@ function changeHp(kind) {
   if (!n || !c) return;
   const before = activeRec().st;
   const label = { dmg: "Урон", heal: "Лечение", temp: "Временные ОЗ" }[kind];
-  updateState((s) => {
-    if (kind === "dmg") {
-      let rest = n;
-      if (s.temp) { const t = Math.min(s.temp, rest); s.temp -= t; rest -= t; }
-      s.hp = Math.max(0, s.hp - rest);
-    } else if (kind === "heal") s.hp = Math.min(c.hpMax, s.hp + n);
+  updateState((s, r) => {
+    if (kind === "dmg") applyDamage(s, r, n);
+    else if (kind === "heal") { s.hp = Math.min(c.hpMax, s.hp + n); afterHeal(s); }
     else if (kind === "temp") s.temp = Math.max(s.temp || 0, n);
   }, (s) => `${label} ${n}: ОЗ ${before.hp}${before.temp ? `+${before.temp}` : ""} → ${s.hp}${s.temp ? `+${s.temp}` : ""}`, { kind, n });
 }
@@ -1108,6 +1301,10 @@ app.addEventListener("click", (ev) => {
     return a?.choices[Number(d.ask)]?.fn?.();
   }
   if (d.tab) { ui.tab = d.tab; return render(); }
+  if (d.condAdd) return changeCond(d.rec, d.condAdd, "inc");
+  if (d.condInc) return changeCond(d.rec, d.condInc, "inc");
+  if (d.condDec) return changeCond(d.rec, d.condDec, "dec");
+  if (d.condDel) return changeCond(d.rec, d.condDel, "del");
   if (d.roll !== undefined && d.mod !== undefined) return rollCheck(d.roll, Number(d.mod));
   if (d.dmg !== undefined) {
     const w = activeChar().weapons[Number(d.dmg)];
@@ -1151,8 +1348,12 @@ app.addEventListener("click", (ev) => {
       return updateState((s) => { s.hero = Math.max(0, Math.min(3, (s.hero ?? 1) + (d.action === "hero+" ? 1 : -1))); },
         (s) => `Очки героя: ${s.hero}`);
     case "rest":
-      updateState((s) => { s.hp = activeChar().hpMax; s.temp = 0; s.slotsUsed = {}; s.focusUsed = 0; },
-        "Длительный отдых: ОЗ, ячейки и фокус восстановлены");
+      updateState((s, r) => {
+        s.conds ||= {};
+        delete s.conds.fatigued;
+        for (const k of ["doomed", "drained"]) { if (s.conds[k] > 1) s.conds[k] -= 1; else delete s.conds[k]; }
+        s.hp = effSummary(r).hpMax; s.temp = 0; s.slotsUsed = {}; s.focusUsed = 0;
+      }, "Длительный отдых: ОЗ, ячейки и фокус восстановлены; Утомление снято, Обречён и Истощение −1");
       return notify("Длительный отдых: ОЗ, ячейки и фокус восстановлены", "SUCCESS");
     case "refocus":
       return updateState((s) => { s.focusUsed = Math.max(0, (s.focusUsed || 0) - 1); }, "Перефокусировка: +1 очко фокуса");
@@ -1165,6 +1366,23 @@ app.addEventListener("click", (ev) => {
     case "import-id": return importById(document.getElementById("pbId").value);
     case "hist-reload": return loadHistory(activeRec(), true);
     case "hist-clear": return clearHistory();
+    case "cond-pick": {
+      const where = t.closest(".condbar, .picker")?.classList.contains("party") ? "party" : "sheet";
+      const key = d.rec + ":" + where;
+      ui.condPick = ui.condPick === key ? null : key;
+      return render();
+    }
+    case "pers-add": {
+      const val = document.getElementById("pers-" + d.rec)?.value.trim();
+      if (!val) return;
+      if (!leadingFormula(val) && !/^\d+/.test(val)) return notify("Начните с урона: например «1d6 огонь» или «2 кровотечение»", "ERROR");
+      return updateRec(d.rec, (s) => {
+        s.conds ||= {};
+        s.conds.persistent = s.conds.persistent ? `${s.conds.persistent}, ${val}` : val;
+      }, `Состояние: продолжительный урон ${val}`);
+    }
+    case "end-turn": return endTurn(d.rec);
+    case "recovery": return recoveryCheck(d.rec);
     case "admin-save": return saveAdminPass();
     case "admin-forget": localStorage.removeItem(ADMIN_KEY); ui.adminMsg = ""; return render();
     case "fa-skill-add": {
