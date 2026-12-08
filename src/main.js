@@ -555,7 +555,7 @@ function renderParty() {
   const list = Object.values(roster).filter((r) => isGM() || r.owner).sort(byName);
   if (!list.length) return `<p class="muted">В комнате пока нет персонажей.</p>`;
   const head = `<div class="session-row"><b>Сессия №${session.n}</b>
-    ${isGM() ? `<button class="mini" data-action="new-session" title="Обнулить счётчики удачи">Начать новую</button>` : ""}</div>`;
+    ${isGM() ? `<button class="mini" data-action="new-session" title="Обнулить счётчики удачи">Начать новую</button>${session.n > 1 ? ` <button class="mini" data-action="undo-session" title="Вернуть предыдущий номер сессии">↶ №${session.n - 1}</button>` : ""}` : ""}</div>`;
   return head + list.map(partyCard).join("");
 }
 
@@ -1401,7 +1401,11 @@ app.addEventListener("click", (ev) => {
     case "lib-load": return loadLibrary();
     case "new-session": {
       return askConfirm(`Начать сессию №${session.n + 1}? Счётчики удачи обнулятся (история бросков сохранится).`, "Начать",
-        () => setMeta({ [SESSION_KEY]: { n: session.n + 1, started: Date.now() } }).then(render));
+        () => setMeta({ [SESSION_KEY]: { n: session.n + 1, started: Date.now(), prev: session.started || null } }).then(render));
+    }
+    case "undo-session": {
+      return askConfirm(`Вернуться к сессии №${session.n - 1}? Счётчики удачи той сессии вернутся, если в новой ещё не было бросков.`, "Вернуть",
+        () => setMeta({ [SESSION_KEY]: { n: session.n - 1, started: session.prev || session.started } }).then(render));
     }
     case "import-text":
       try { addCharacter(document.getElementById("pbText").value); }
