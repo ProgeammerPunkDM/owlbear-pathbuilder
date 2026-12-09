@@ -22,6 +22,7 @@ import {
 } from "./shared.js";
 import { combatants, startTurnActions, condText } from "./combat.js";
 import { loadShields, COMMON as COMMON_SHIELDS, SHIELD_RU, RU_GRADE, shieldStats, shieldAcBonus, blockSplit, hasShieldBlock, detectShields, shieldKnown } from "./shields.js";
+import { loadHeal, healFormula } from "./heal.js";
 import { INSTINCTS, canRage, detectInstinct, rageDamage, rageTemp, rageSelfDamage, isRangedWeapon, rageFeatures } from "./barbarian.js";
 
 // ?token=<id> — окно открыто из контекстного меню токена
@@ -828,6 +829,7 @@ function kinInfo(rec, c) {
 
 // ---------- щит ----------
 loadShields(() => { try { render(); } catch { /* интерфейс ещё не готов */ } });
+loadHeal(() => { try { render(); } catch { /* интерфейс ещё не готов */ } });
 
 /** Поднятый щит: обстоятельственный бонус к КБ */
 function shieldAdjust(c, rec) {
@@ -1588,6 +1590,30 @@ function invChange(id, name, delta, use) {
   if (use) sendRollFor(rec, `${rec.name} использует «${name}» (осталось ${next})`);
 }
 
+/** Выпить лечащее зелье: бросок, лечение, −1 в инвентаре — одной записью */
+function drinkHeal(id, name) {
+  const rec = roster[id];
+  const c = sheetOf(rec);
+  const f = healFormula(name);
+  if (!c || !f || !canEditConds(rec)) return;
+  const item = gearList(charOf(rec), rec).find((x) => x.name === name);
+  if (!item?.qty) return notify(`«${name}» закончилось`, "WARNING");
+  const r = rollFormula(f);
+  if (!r) return notify(`Не понял формулу: ${f}`, "ERROR");
+  const before = rec.st.hp;
+  let after = before;
+  updateRec(id, (s) => {
+    s.inv ||= {};
+    const next = item.qty - 1;
+    s.inv[name] = item.extra ? { b: null, q: next, x: 1 } : { b: item.base, q: next };
+    if (!item.extra && next === item.base) delete s.inv[name];
+    s.hp = Math.min(c.hpMax, s.hp + r.total);
+    afterHeal(s);
+    after = s.hp;
+  }, `${name}: лечение ${r.total} (${r.text}), ОЗ ${before} → ${after}, осталось ${item.qty - 1}`, { kind: "heal", n: r.total, item: name, d: -1, use: true });
+  sendRollFor(rec, `🧪 ${rec.name} пьёт «${name}»: лечение 🎲 ${f} = ${r.total} (${r.text}) · ОЗ ${before} → ${after}/${c.hpMax} · осталось ${item.qty - 1}`, "SUCCESS");
+}
+
 function invAdd(id) {
   const name = document.getElementById("invName")?.value.trim();
   const q = Math.max(1, parseInt(document.getElementById("invQty")?.value, 10) || 1);
@@ -1654,7 +1680,8 @@ function renderGear(c, rec) {
   const row = (it, cons) => {
     const n = esc(it.name);
     const ctrls = !can ? "" : cons
-      ? `<button class="mini" data-inv="${n}" data-inv-d="-1" data-use="1" data-rec="${rid}" title="Потратить 1 и сообщить всем" ${it.qty ? "" : "disabled"}>Исп.</button>
+      ? `${healFormula(it.name) ? `<button class="mini heal-btn" data-heal="${n}" data-rec="${rid}" title="Выпить: бросить ${esc(healFormula(it.name))}, восстановить ОЗ и потратить 1" ${it.qty ? "" : "disabled"}>🧪 ${esc(healFormula(it.name))}</button>` : ""}
+         <button class="mini" data-inv="${n}" data-inv-d="-1" data-use="1" data-rec="${rid}" title="Потратить 1 и сообщить всем" ${it.qty ? "" : "disabled"}>Исп.</button>
          <button class="mini" data-inv="${n}" data-inv-d="1" data-rec="${rid}" title="+1">+</button>`
       : `<button class="mini" data-inv="${n}" data-inv-d="-1" data-rec="${rid}" title="−1">−</button>
          <button class="mini" data-inv="${n}" data-inv-d="1" data-rec="${rid}" title="+1">+</button>`;
@@ -2496,6 +2523,7 @@ app.addEventListener("click", (ev) => {
   if (d.cbDel) return removeCombatant(d.cbDel);
   if (d.npcHide) return setCombat({ ...combat, npcs: combat.npcs.map((n) => (n.id === d.npcHide ? { ...n, hidden: !n.hidden } : n)) });
   if (d.partyView) { ui.partyView = d.partyView; return render(); }
+  if (d.heal) return drinkHeal(d.rec, d.heal);
   if (d.invD) return invChange(d.rec, d.inv, Number(d.invD), !!d.use);
   if (d.invDel) return invDelete(d.rec, d.invDel);
   if (d.dmg !== undefined) return rollWeaponDamage(Number(d.dmg), !!d.crit);

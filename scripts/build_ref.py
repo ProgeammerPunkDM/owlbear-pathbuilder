@@ -89,6 +89,7 @@ for f in sorted(glob.glob(os.path.join(os.path.dirname(__file__), "ru", "*.json"
 PC = ("Pathfinder Player Core", "Pathfinder Player Core 2")
 todo = []
 entries = collections.defaultdict(list)
+HEAL = {}  # лечащие расходники: название → формула
 SHIELDS = {}  # щиты: [название, бонус КБ, твёрдость, ОЗ, порог поломки]
 count = 0
 for pack, kind in PACKS.items():
@@ -130,6 +131,9 @@ for pack, kind in PACKS.items():
                 e["hi"] = {"i": h.get("interval", 1), "d": list(h["damage"].values())}
             if "cantrip" in tr.get("value", []): e["ct"] = 1
             if "focus" in tr.get("value", []): e["fo"] = 1
+        dmg = s.get("damage") if isinstance(s.get("damage"), dict) else None
+        if kind == "item" and d.get("type") == "consumable" and dmg and dmg.get("kind") == "healing" and dmg.get("formula"):
+            HEAL[norm(d["name"])] = [d["name"], dmg["formula"]]
         if kind == "item" and d.get("type") == "shield" and s.get("hp", {}).get("max"):
             hp = s["hp"]["max"]
             SHIELDS[norm(d["name"])] = [d["name"], s.get("acBonus", 0), s.get("hardness", 0), hp, hp // 2]
@@ -169,6 +173,7 @@ for key, list_ in entries.items():
     txt = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     total += len(txt)
     open(os.path.join(OUT, key + ".json"), "w").write(txt)
+json.dump(HEAL, open(os.path.join(OUT, "heal.json"), "w"), ensure_ascii=False, separators=(",", ":"))
 json.dump(SHIELDS, open(os.path.join(OUT, "shields.json"), "w"), ensure_ascii=False, separators=(",", ":"))
 json.dump({"v": 1, "count": count}, open(os.path.join(OUT, "index.json"), "w"))
 json.dump(todo, open(os.path.join(os.path.dirname(__file__), "ru_todo.json"), "w"), ensure_ascii=False, indent=0)
