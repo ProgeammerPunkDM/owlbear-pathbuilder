@@ -245,3 +245,7 @@ button.ref { background: none; border: none; padding: 0; margin: 0; font: inheri
 .shcfg input { width: 48px; }
 .big.raised { outline: 2px solid #607d8b; }
 .bad { color: #b3261e; }
+
+/* Доспехи и щиты */
+.feat.armor-row { display: block; }
+.armor-row details.raw code { display: block; font-size: 11px; white-space: pre-wrap; word-break: break-all; opacity: 0.8; }

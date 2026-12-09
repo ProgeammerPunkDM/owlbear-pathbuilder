@@ -21,7 +21,7 @@ import {
   SETTINGS_KEY, SESSION_KEY, STATS_PREFIX, newId, COMBAT_KEY,
 } from "./shared.js";
 import { combatants, startTurnActions, condText } from "./combat.js";
-import { loadShields, COMMON as COMMON_SHIELDS, SHIELD_RU, RU_GRADE, shieldStats, shieldAcBonus, blockSplit, hasShieldBlock, detectShields } from "./shields.js";
+import { loadShields, COMMON as COMMON_SHIELDS, SHIELD_RU, RU_GRADE, shieldStats, shieldAcBonus, blockSplit, hasShieldBlock, detectShields, shieldKnown } from "./shields.js";
 import { INSTINCTS, canRage, detectInstinct, rageDamage, rageTemp, rageSelfDamage, isRangedWeapon, rageFeatures } from "./barbarian.js";
 
 // ?token=<id> — окно открыто из контекстного меню токена
@@ -1603,6 +1603,46 @@ function invDelete(id, name) {
   updateRec(id, (s) => { if (s.inv) delete s.inv[name]; }, `Снаряжение: убрано ${name}`);
 }
 
+const ARMOR_PROF = { unarmored: "без доспеха", light: "лёгкий доспех", medium: "средний доспех", heavy: "тяжёлый доспех", shield: "щит" };
+const RES_RU = { resilient: "стойкости", "greater resilient": "стойкости (большая)", "major resilient": "стойкости (высшая)" };
+
+/** Доспехи и щиты: что пришло из Pathbuilder и что из этого понял мод */
+function renderArmorBlock(c, rec) {
+  const st = rec.st.shield;
+  const sh = shieldStats(charOf(rec), st);
+  const found = detectShields(charOf(rec));
+  const isShield = (a) => a.prof === "shield" || found.includes(a.baseName) || shieldKnown(a.baseName);
+  const rows = c.armor.map((a) => {
+    const shield = isShield(a);
+    const bits = [];
+    if (a.pot && !shield) bits.push(`руна мощи +${a.pot}`);
+    if (a.pot && shield) bits.push(`число «мощи» ${a.pot} → руна укрепления`);
+    if (a.res) bits.push(RES_RU[String(a.res).toLowerCase()] ? `руна ${RES_RU[String(a.res).toLowerCase()]}` : `руна: ${a.res}`);
+    for (const r of a.runes) bits.push(`руна: ${r}`);
+    if (/reinforcing|rune/i.test(a.name) && a.name !== a.baseName) bits.push(`руна в названии: ${a.name}`);
+    return `<div class="feat armor-row">
+      <div>${refBtn(a.baseName, { kind: "item", label: (shield ? "🛡 " : "") + a.name })}
+        <span class="muted small">· ${esc(ARMOR_PROF[a.prof] || a.prof || (shield ? "щит" : "доспех"))}${a.worn ? " · надет" : ""}</span></div>
+      <div class="small">${bits.length ? esc(bits.join(" · ")) : `<span class="muted">рун в экспорте нет</span>`}</div>
+      <details class="raw"><summary class="muted small">данные экспорта</summary><code>${esc(a.raw)}</code></details>
+    </div>`;
+  });
+  // Щит, найденный не в доспехах (в снаряжении или оружии)
+  const elsewhere = found.filter((n) => !c.armor.some((a) => a.baseName === n));
+  for (const n of elsewhere) rows.push(`<div class="feat armor-row"><div>${refBtn(n, { kind: "item", label: "🛡 " + n })}
+    <span class="muted small">· щит (найден в снаряжении)</span></div></div>`);
+  const shieldInfo = sh
+    ? `<div class="status small">Мод использует щит <b>${esc(sh.name)}</b>: +${sh.ac} КБ, твёрдость ${sh.h}, ОЗ ${sh.hp}, ПП ${sh.bt}.
+        ${sh.runeGrade ? `Руна укрепления: ${esc(RU_GRADE[sh.runeGrade])}${sh.runeManual ? " (выбрана вручную)" : " (из билда)"}.` : "Руна укрепления не найдена — её можно выбрать через ✎ на карточке щита (вкладка «Лист»)."}</div>`
+    : c.shield ? `<div class="status small">Щит даёт +${c.shield} к КБ, но какой это щит, не понятно — выберите его на вкладке «Лист».</div>` : "";
+  if (!rows.length && !shieldInfo) return "";
+  return `<div class="card"><div class="wname">Доспехи и щиты</div>
+    ${rows.join("") || `<span class="muted small">В экспорте нет доспехов</span>`}
+    ${shieldInfo}
+    <div class="muted small">КБ доспеха (с рунами) уже посчитан Pathbuilder: ${charOf(rec).ac} (без поднятого щита и состояний).</div>
+  </div>`;
+}
+
 function renderGear(c, rec) {
   const m = c.money;
   const money = ["pp", "gp", "sp", "cp"]
@@ -1631,6 +1671,7 @@ function renderGear(c, rec) {
         <input id="invQty" type="number" min="1" value="1" class="qty"/><button data-action="inv-add" data-rec="${rid}">Добавить</button></div>`
     : "";
   return `<div class="card"><div class="pills">${money}</div></div>
+    ${renderArmorBlock(c, rec)}
     <div class="card"><div class="wname">Расходники</div>
       ${cons.map((it) => row(it, true)).join("") || `<span class="muted small">Зелий, свитков, боеприпасов и т. п. нет</span>`}
       ${add}</div>

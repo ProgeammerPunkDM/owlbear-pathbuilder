@@ -227,6 +227,8 @@ export function computeCharacter(b) {
       name: a.display || a.name, baseName: a.name, worn: !!a.worn, prof: a.prof || "", pot: num(a.pot),
       // Всё, где Pathbuilder может указать руну (у щитов — руна укрепления)
       runeText: [a.display, a.res, a.pot, ...(Array.isArray(a.runes) ? a.runes : [])].filter((x) => x !== undefined && x !== null && x !== "" && x !== 0).map(String),
+      res: a.res || "", runes: (Array.isArray(a.runes) ? a.runes : []).filter(Boolean).map(String),
+      raw: JSON.stringify(a),
     })),
     casters,
     focus,
