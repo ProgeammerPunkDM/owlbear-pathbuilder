@@ -21,6 +21,7 @@ import {
   SETTINGS_KEY, SESSION_KEY, STATS_PREFIX, newId, COMBAT_KEY,
 } from "./shared.js";
 import { combatants, startTurnActions, condText } from "./combat.js";
+import { loadShields, COMMON as COMMON_SHIELDS, SHIELD_RU, shieldStats, shieldAcBonus, blockSplit, hasShieldBlock, detectShields } from "./shields.js";
 import { INSTINCTS, canRage, detectInstinct, rageDamage, rageTemp, rageSelfDamage, isRangedWeapon, rageFeatures } from "./barbarian.js";
 
 // ?token=<id> — окно открыто из контекстного меню токена
@@ -65,7 +66,7 @@ function charOf(rec) {
   return c;
 }
 /** Лист с учётом состояний (все числа уже со штрафами) */
-const sheetOf = (rec) => rageAdjust(kinAdjust(applyConditions(charOf(rec), rec?.st?.conds), rec), rec);
+const sheetOf = (rec) => shieldAdjust(rageAdjust(kinAdjust(applyConditions(charOf(rec), rec?.st?.conds), rec), rec), rec);
 const activeChar = () => sheetOf(activeRec());
 
 // ---------- метаданные комнаты ----------
@@ -572,6 +573,11 @@ function healthHtml(rec) {
 
 /** Сводка персонажа с учётом состояний (для группы) */
 function effSummary(rec) {
+  const base = effSummaryConds(rec);
+  const sb = rec.st?.shield?.raised ? shieldAcBonus(shieldStats(charOf(rec), rec.st.shield), rec.st.shield) : 0;
+  return sb ? { ...base, ac: base.ac + sb } : base;
+}
+function effSummaryConds(rec) {
   const s = rec.sum, conds = rec.st?.conds;
   if (!conds || !Object.keys(conds).length) return s;
   const pen = (kind, ability) => penalties(conds, { kind, ability }).total;
@@ -598,6 +604,7 @@ function partyCard(rec) {
       <span class="pill">Стк ${fmtMod(p.fort)}</span><span class="pill">Реа ${fmtMod(p.ref)}</span><span class="pill">Вол ${fmtMod(p.will)}</span>
       <span class="pill">КС ${p.classDC}</span><span class="pill">${p.speed} фт</span><span class="pill">Героя: ${rec.st.hero ?? 1}</span>
       ${rec.st.rage ? `<span class="pill rage-pill">🔥 ярость</span>` : ""}
+      ${rec.st.shield?.raised ? `<span class="pill">🛡 щит поднят</span>` : ""}
     </div>${renderCondBar(rec, "party")}${luckHtml(rec.id)}</div>`;
 }
 
@@ -722,6 +729,7 @@ function renderHeader(c, e) {
       <button data-action="dmg" title="Урон">−</button>
       <button data-action="heal" title="Лечение">+</button>
       <button data-action="temp" title="Временные ОЗ">⛨</button>
+      ${e.shield?.raised && hasShieldBlock(c) ? `<button data-action="sh-block" data-rec="${esc(activeRec()?.id || "")}" title="Блок щитом: урон из поля «±» сначала гасит щит">🛡</button>` : ""}
     </div>
   </div>`;
 }
@@ -744,11 +752,12 @@ function renderMain(c, e) {
   return `
     <div class="grid6">${abil}</div>
     <div class="row3">
-      <div class="big"><div class="v">${c.ac}${c.shield ? `<small>+${c.shield}</small>` : ""}</div><div class="l">КБ</div></div>
+      <div class="big ${e.shield?.raised ? "raised" : ""}" title="${esc(c.notes?.КБ || "")}"><div class="v">${c.ac}${c.shield && !e.shield?.raised ? `<small>+${c.shield}</small>` : ""}</div><div class="l">КБ${e.shield?.raised ? " 🛡" : ""}</div></div>
       ${stat("Восприятие", c.perception.value, null, PROF_NAMES[c.perception.rank])}
       <div class="big"><div class="v">${c.speed}</div><div class="l">Скорость, фт</div></div>
     </div>
     <div class="row3">${saves}</div>
+    ${renderShield(c, activeRec())}
     <div class="row3">
       <div class="big"><div class="v">${c.classDC}</div><div class="l">КС класса</div></div>
       <button class="big" data-roll="Инициатива (Восприятие)" data-mod="${c.perception.value}"><div class="v">⚔</div><div class="l">Инициатива</div></button>
@@ -815,6 +824,108 @@ function kinInfo(rec, c) {
     infusions: ["Weapon Infusion", "Two-Element Infusion", "Chain Infusion"].filter(has),
     atk: base.classDC - 10 + att + pen.total, penNote: pen.total ? condDescribe(pen.parts) : "", dc: c.classDC,
   };
+}
+
+// ---------- щит ----------
+loadShields(() => { try { render(); } catch { /* интерфейс ещё не готов */ } });
+
+/** Поднятый щит: обстоятельственный бонус к КБ */
+function shieldAdjust(c, rec) {
+  const st = rec?.st?.shield;
+  if (!c || !st?.raised) return c;
+  const sh = shieldStats(c, st);
+  const b = shieldAcBonus(sh, st);
+  if (!b) return c;
+  return { ...c, ac: c.ac + b, notes: { ...c.notes, КБ: [c.notes?.КБ, `+${b} поднятый щит`].filter(Boolean).join(", ") } };
+}
+
+const shieldVisible = (c, rec) => !!(rec.st.shield || c.shield || detectShields(c).length || hasShieldBlock(c));
+
+function renderShield(c, rec) {
+  if (!shieldVisible(c, rec)) return "";
+  const st = rec.st.shield || {};
+  const sh = shieldStats(charOf(rec), st);
+  const can = canEditConds(rec);
+  const rid = esc(rec.id);
+  const dis = can ? "" : "disabled";
+  const found = detectShields(charOf(rec));
+  const pickChips = (found.length > 1 || !sh || st.pick)
+    ? `<div class="chips">${[...new Set([...found, ...COMMON_SHIELDS])].map((n) =>
+        `<button class="chip ${sh?.name === n ? "on" : ""}" data-sh-pick="${esc(n)}" data-rec="${rid}" ${dis}>${esc(SHIELD_RU[n] || n)}</button>`).join("")}</div>`
+    : "";
+  if (!sh) {
+    return `<div class="card shield"><div class="wname">🛡 Щит</div>
+      <div class="muted small">${c.shield ? `В билде есть щит (+${c.shield} к КБ), но не удалось понять какой.` : "Щит в билде не найден."} Выберите:</div>${pickChips}</div>`;
+  }
+  const pct = sh.hp ? Math.max(0, Math.min(100, (sh.cur / sh.hp) * 100)) : 0;
+  const state = sh.destroyed ? `<b class="bad">уничтожен</b>` : sh.broken ? `<b class="bad">сломан</b>` : "";
+  const bonus = shieldAcBonus(sh, st);
+  const edit = ui.shEdit === rec.id
+    ? `<div class="custom shcfg">
+        <label>КБ <input id="sh-ac" type="number" value="${sh.ac}"></label><label>Тв <input id="sh-h" type="number" value="${sh.h}"></label>
+        <label>ОЗ <input id="sh-hp" type="number" value="${sh.hp}"></label><label>ПП <input id="sh-bt" type="number" value="${sh.bt}"></label>
+        <button data-action="sh-cfg" data-rec="${rid}">OK</button>
+        <button class="mini" data-action="sh-cfg-reset" data-rec="${rid}" title="Вернуть характеристики по справочнику">↺</button></div>`
+    : "";
+  return `<div class="card shield ${st.raised && !sh.broken ? "on" : ""}">
+    <div class="title-row"><div>${refBtn(sh.name, { kind: "item", label: "🛡 " + sh.name })}
+      <span class="muted small">+${sh.ac} КБ · твёрдость ${sh.h}${sh.rune ? ` · ${esc(sh.rune)}` : ""}${sh.edited ? " · ✎ вручную" : ""}</span> ${state}</div>
+      ${can ? `<button class="mini" data-action="sh-edit" data-rec="${rid}" title="Изменить характеристики щита">✎</button>` : ""}</div>
+    ${edit}
+    <div class="hpbar small"><div class="fill" style="width:${pct}%"></div><span>ОЗ щита ${sh.cur} / ${sh.hp} · ПП ${sh.bt}</span></div>
+    <div class="wrow">
+      <button class="${st.raised ? "on" : ""}" data-action="sh-raise" data-rec="${rid}" ${dis || (sh.broken && !st.raised ? "disabled" : "")}
+        title="◆ Поднять щит: +${sh.ac} обстоятельств. к КБ до начала вашего следующего хода">${st.raised ? `Щит поднят (+${bonus})` : "◆ Поднять щит"}</button>
+      ${sh.cover && st.raised ? `<button class="chip ${st.cover ? "on" : ""}" data-action="sh-cover" data-rec="${rid}" ${dis} title="Укрыться за поднятым башенным щитом: КБ +4">Укрыться (+4)</button>` : ""}
+      ${hasShieldBlock(c) ? `<button data-action="sh-block" data-rec="${rid}" ${dis || (!st.raised || sh.broken ? "disabled" : "")}
+        title="⟲ Блок щитом: впишите урон в поле «±» вверху. Щит поглощает до ${sh.h}, остаток получаете вы и щит.">⟲ Блок щитом</button>` : ""}
+    </div>
+    <div class="wrow">
+      <input type="number" class="hpinput" id="shDelta-${rid}" placeholder="±" title="Урон щиту или починка">
+      <button class="mini" data-action="sh-dmg" data-rec="${rid}" ${dis} title="Урон щиту (твёрдость не вычитается)">− щиту</button>
+      <button class="mini" data-action="sh-fix" data-rec="${rid}" ${dis} title="Починить щит на это число ОЗ">+ починка</button>
+      ${st.dmg ? `<button class="mini" data-action="sh-full" data-rec="${rid}" ${dis} title="Полностью восстановить">⟳ целый</button>` : ""}
+    </div>
+    ${sh.broken ? `<div class="muted small">Сломанный щит нельзя поднять и им нельзя блокировать, пока его не починят (ОЗ выше ПП).</div>` : ""}
+    ${pickChips}
+  </div>`;
+}
+
+function shieldBlock(id) {
+  const rec = roster[id];
+  const c = charOf(rec);
+  const sh = shieldStats(c, rec?.st?.shield);
+  const n = Math.abs(parseInt(document.getElementById("hpDelta")?.value, 10));
+  if (!sh) return;
+  if (!n) return notify("Впишите урон атаки в поле «±» вверху, затем «Блок щитом»", "WARNING");
+  const { blocked, toChar, toShield } = blockSplit(sh, n);
+  let after;
+  updateRec(id, (s) => {
+    s.shield = { ...s.shield, dmg: Math.min(sh.hp, (s.shield.dmg || 0) + toShield) };
+    if (toChar) applyDamage(s, rec, toChar);
+    if (s.act && inCombat(rec)) s.act.r = true;
+    after = shieldStats(c, s.shield);
+    if (after.broken) s.shield.raised = false;
+  }, () => `Блок щитом: урон ${n}, щит поглотил ${blocked}, персонажу ${toChar}, щиту ${toShield}`, { kind: "dmg", n: toChar });
+  const hp = document.getElementById("hpDelta"); if (hp) hp.value = "";
+  sendRollFor(rec, `🛡 ${rec.name}: Блок щитом — урон ${n}, твёрдость ${sh.h} поглотила ${blocked}; персонажу ${toChar}, щиту ${toShield} (ОЗ щита ${after.cur}/${after.hp})${after.destroyed ? " — ЩИТ УНИЧТОЖЕН" : after.broken ? " — щит сломан" : ""}`,
+    after.broken ? "WARNING" : "DEFAULT");
+}
+
+function shieldHp(id, kind) {
+  const rec = roster[id];
+  const c = charOf(rec);
+  const sh = shieldStats(c, rec?.st?.shield);
+  if (!sh) return;
+  let n = kind === "full" ? sh.hp : Math.abs(parseInt(document.getElementById("shDelta-" + id)?.value, 10));
+  if (!n) return;
+  let after;
+  updateRec(id, (s) => {
+    const dmg = s.shield?.dmg || 0;
+    s.shield = { ...s.shield, dmg: kind === "dmg" ? Math.min(sh.hp, dmg + n) : Math.max(0, dmg - n) };
+    after = shieldStats(c, s.shield);
+    if (after.broken) s.shield.raised = false;
+  }, () => `${kind === "dmg" ? `Урон щиту ${n}` : "Починка щита"}: ОЗ щита ${sh.cur} → ${after.cur}${after.destroyed ? " (уничтожен)" : after.broken ? " (сломан)" : ""}`);
 }
 
 // ---------- варвар: ярость ----------
@@ -1619,6 +1730,7 @@ function startTurn(id) {
       if (a.stunned) s.conds.stunned = a.stunned; else delete s.conds.stunned;
     }
     s.act = { enc: combat.id, max: a.max, used: 0, r: false };
+    if (s.shield?.raised) { s.shield.raised = false; s.shield.cover = false; }
   });
 }
 
@@ -2364,6 +2476,9 @@ app.addEventListener("click", (ev) => {
     ui.blast = { ...ui.blast, [rid]: { ...cur, [o]: ["melee", "two", "sit"].includes(o) ? v === "1" : v || null } };
     return render();
   }
+  if (d.shPick) {
+    return updateRec(d.rec, (s) => { s.shield = { ...s.shield, pick: d.shPick, dmg: 0 }; delete s.shield.cfg; }, `Щит: ${d.shPick}`);
+  }
   if (d.rageInst) {
     const cur = roster[d.rec]?.st?.instinct;
     return updateRec(d.rec, (s) => { if (cur === d.rageInst) delete s.instinct; else s.instinct = d.rageInst; },
@@ -2479,6 +2594,27 @@ app.addEventListener("click", (ev) => {
       const n = rec.level;
       updateRec(d.rec, (s) => { s.temp = Math.max(s.temp || 0, n); }, `Узел дерева: временные ОЗ ${n}`);
       return sendRollFor(rec, `${rec.name}: узел дерева — ${n} временных ОЗ до начала следующего хода`);
+    }
+    case "sh-raise": {
+      const rec = roster[d.rec];
+      const up = !rec.st.shield?.raised;
+      updateRec(d.rec, (s) => { s.shield = { ...s.shield, raised: up, cover: false }; }, up ? "Поднял щит" : "Опустил щит");
+      if (up) {
+        const sh = shieldStats(charOf(rec), rec.st.shield);
+        sendRollFor(rec, `🛡 ${rec.name} поднимает щит: КБ +${sh?.ac ?? "?"} до начала своего следующего хода`);
+      }
+      return;
+    }
+    case "sh-cover": return updateRec(d.rec, (s) => { s.shield = { ...s.shield, cover: !s.shield?.cover }; }, "Укрылся за башенным щитом");
+    case "sh-block": return shieldBlock(d.rec);
+    case "sh-dmg": case "sh-fix": case "sh-full": return shieldHp(d.rec, d.action.slice(3));
+    case "sh-edit": ui.shEdit = ui.shEdit === d.rec ? null : d.rec; return render();
+    case "sh-cfg": case "sh-cfg-reset": {
+      const v = (k) => { const x = parseInt(document.getElementById("sh-" + k)?.value, 10); return Number.isFinite(x) ? Math.max(0, x) : undefined; };
+      const cfg = d.action === "sh-cfg" ? { ac: v("ac"), h: v("h"), hp: v("hp"), bt: v("bt") } : null;
+      ui.shEdit = null;
+      return updateRec(d.rec, (s) => { s.shield = { ...s.shield }; if (cfg) s.shield.cfg = cfg; else delete s.shield.cfg; },
+        cfg ? `Щит: КБ +${cfg.ac}, твёрдость ${cfg.h}, ОЗ ${cfg.hp}, ПП ${cfg.bt}` : "Щит: характеристики по справочнику");
     }
     case "rage-start": return startRage(d.rec);
     case "rage-end": return endRage(d.rec);

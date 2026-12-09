@@ -1,0 +1,96 @@
+// Щиты: характеристики (public/ref/shields.json из данных PF2e для Foundry), руны укрепления, поломка.
+//
+// Состояние щита — rec.st.shield:
+//   { pick: название, dmg: полученный урон, raised: поднят, cover: укрылся за башенным щитом,
+//     cfg: { ac, h, hp, bt } — ручная правка характеристик }
+import { BASE } from "./shared.js";
+import { normName } from "./ref.js";
+
+let table = null; // norm → [название, бонус КБ, твёрдость, ОЗ, ПП]
+let loading = null;
+export function loadShields(onReady) {
+  if (table || loading) return;
+  loading = fetch(`${BASE}ref/shields.json`).then((r) => (r.ok ? r.json() : {})).catch(() => ({}))
+    .then((t) => { table = t; onReady?.(); });
+}
+
+/** Обычные щиты на выбор, если в билде не нашлось */
+export const COMMON = ["Wooden Shield", "Steel Shield", "Buckler", "Tower Shield", "Fortress Shield", "Heavy Rondache", "Hide Shield", "Meteor Shield"];
+export const SHIELD_RU = {
+  "Wooden Shield": "Деревянный", "Steel Shield": "Стальной", Buckler: "Баклер", "Tower Shield": "Башенный",
+  "Fortress Shield": "Крепостной", "Heavy Rondache": "Тяжёлая рондаш", "Hide Shield": "Кожаный", "Meteor Shield": "Метеор",
+};
+
+// Руны укрепления: [+твёрдость, +ОЗ, +ПП, макс. твёрдость, макс. ОЗ, макс. ПП]
+const REINFORCING = {
+  minor: [3, 44, 22, 8, 64, 32], lesser: [3, 52, 26, 10, 80, 40], moderate: [3, 64, 32, 13, 104, 52],
+  greater: [5, 80, 40, 15, 120, 60], major: [5, 84, 42, 17, 136, 68], supreme: [7, 108, 54, 20, 160, 80],
+};
+const RU_GRADE = { minor: "низшая", lesser: "малая", moderate: "средняя", greater: "большая", major: "высшая", supreme: "превосходная" };
+
+const find = (name) => {
+  if (!table || !name) return null;
+  const s = String(name).replace(/^\+\d+\s*/, "");
+  return table[normName(s)] || table[normName(s.replace(/\s*\([^)]*\)\s*/g, " "))] || null;
+};
+export const shieldKnown = (name) => !!find(name);
+
+function reinforcing(strings) {
+  for (const s of strings) {
+    if (!/reinforcing/i.test(s)) continue;
+    const g = /(minor|lesser|moderate|greater|major|supreme)/i.exec(s);
+    if (g) return g[1].toLowerCase();
+  }
+  return null;
+}
+
+/** Все строки билда, где может найтись щит */
+const candidates = (c) => [
+  ...(c.shields || []), ...(c.equipment || []).map((e) => e.name), ...(c.weapons || []).map((w) => w.baseName),
+].filter(Boolean).map(String);
+
+/** Щиты, найденные в билде */
+export const detectShields = (c) => [...new Set(candidates(c).map((n) => find(n)?.[0]).filter(Boolean))];
+
+/** Итоговые характеристики выбранного щита или null */
+export function shieldStats(c, st) {
+  if (!table || !c) return null;
+  const found = detectShields(c);
+  const name = st?.pick || found[0] || null;
+  const row = find(name);
+  const cfg = st?.cfg || {};
+  if (!row && !Object.keys(cfg).length) return null;
+  let [n, ac, h, hp, bt] = row || [name || "Щит", c.shield || 2, 0, 0, 0];
+  const g = row ? reinforcing(candidates(c)) : null;
+  if (g) {
+    const [dh, dhp, dbt, mh, mhp, mbt] = REINFORCING[g];
+    h = Math.max(h, Math.min(h + dh, mh)); hp = Math.max(hp, Math.min(hp + dhp, mhp)); bt = Math.max(bt, Math.min(bt + dbt, mbt));
+  }
+  if (cfg.ac != null) ac = cfg.ac;
+  if (cfg.h != null) h = cfg.h;
+  if (cfg.hp != null) hp = cfg.hp;
+  if (cfg.bt != null) bt = cfg.bt;
+  const cur = Math.max(0, hp - (st?.dmg || 0));
+  return {
+    name: n, ac, h, hp, bt, cur, rune: g ? `руна укрепления (${RU_GRADE[g]})` : "",
+    broken: hp > 0 && cur <= bt, destroyed: hp > 0 && cur === 0,
+    cover: /tower shield/i.test(n), // Укрыться за поднятым башенным щитом: +4
+    edited: !!Object.keys(cfg).length,
+  };
+}
+
+/** Бонус КБ от поднятого щита (0, если не поднят или сломан) */
+export function shieldAcBonus(sh, st) {
+  if (!sh || !st?.raised || sh.broken) return 0;
+  return st.cover && sh.cover ? 4 : sh.ac;
+}
+
+/** Блок щитом: сколько урона получают персонаж и щит */
+export function blockSplit(sh, dmg) {
+  const blocked = Math.min(sh.h, dmg);
+  const rest = dmg - blocked;
+  return { blocked, toChar: rest, toShield: rest };
+}
+
+export const hasShieldBlock = (c) =>
+  [...(c.specials || []), ...(c.feats || []).map((f) => f.name)].some((n) => /^shield block$/i.test(String(n).trim()));

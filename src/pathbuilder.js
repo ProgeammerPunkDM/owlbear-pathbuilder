@@ -229,6 +229,7 @@ export function computeCharacter(b) {
     focusPoints: num(b.focusPoints),
     feats,
     specials: b.specials || [],
+    shields: (Array.isArray(b.shields) ? b.shields : []).map((x) => (typeof x === "string" ? x : x?.display || x?.name)).filter(Boolean),
     equipment,
     money: b.money || {},
     resistances: b.resistances || [],

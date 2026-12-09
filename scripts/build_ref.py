@@ -89,6 +89,7 @@ for f in sorted(glob.glob(os.path.join(os.path.dirname(__file__), "ru", "*.json"
 PC = ("Pathfinder Player Core", "Pathfinder Player Core 2")
 todo = []
 entries = collections.defaultdict(list)
+SHIELDS = {}  # щиты: [название, бонус КБ, твёрдость, ОЗ, порог поломки]
 count = 0
 for pack, kind in PACKS.items():
     for f in glob.glob(os.path.join(SRC, "packs/pf2e", pack, "**/*.json"), recursive=True):
@@ -129,6 +130,9 @@ for pack, kind in PACKS.items():
                 e["hi"] = {"i": h.get("interval", 1), "d": list(h["damage"].values())}
             if "cantrip" in tr.get("value", []): e["ct"] = 1
             if "focus" in tr.get("value", []): e["fo"] = 1
+        if kind == "item" and d.get("type") == "shield" and s.get("hp", {}).get("max"):
+            hp = s["hp"]["max"]
+            SHIELDS[norm(d["name"])] = [d["name"], s.get("acBonus", 0), s.get("hardness", 0), hp, hp // 2]
         if kind == "item":
             pr = (s.get("price") or {}).get("value") or {}
             if pr: e["pr"] = " ".join(f"{v} {k}" for k, v in pr.items() if v)
@@ -165,6 +169,7 @@ for key, list_ in entries.items():
     txt = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     total += len(txt)
     open(os.path.join(OUT, key + ".json"), "w").write(txt)
+json.dump(SHIELDS, open(os.path.join(OUT, "shields.json"), "w"), ensure_ascii=False, separators=(",", ":"))
 json.dump({"v": 1, "count": count}, open(os.path.join(OUT, "index.json"), "w"))
 json.dump(todo, open(os.path.join(os.path.dirname(__file__), "ru_todo.json"), "w"), ensure_ascii=False, indent=0)
 print(f"перевод: {len(RU)} готово, {len(todo)} осталось")
