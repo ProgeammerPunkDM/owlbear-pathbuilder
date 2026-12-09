@@ -21,7 +21,7 @@ import {
   SETTINGS_KEY, SESSION_KEY, STATS_PREFIX, newId, COMBAT_KEY,
 } from "./shared.js";
 import { combatants, startTurnActions, condText } from "./combat.js";
-import { loadShields, COMMON as COMMON_SHIELDS, SHIELD_RU, shieldStats, shieldAcBonus, blockSplit, hasShieldBlock, detectShields } from "./shields.js";
+import { loadShields, COMMON as COMMON_SHIELDS, SHIELD_RU, RU_GRADE, shieldStats, shieldAcBonus, blockSplit, hasShieldBlock, detectShields } from "./shields.js";
 import { INSTINCTS, canRage, detectInstinct, rageDamage, rageTemp, rageSelfDamage, isRangedWeapon, rageFeatures } from "./barbarian.js";
 
 // ?token=<id> — окно открыто из контекстного меню токена
@@ -872,6 +872,10 @@ function renderShield(c, rec) {
       <span class="muted small">+${sh.ac} КБ · твёрдость ${sh.h}${sh.rune ? ` · ${esc(sh.rune)}` : ""}${sh.edited ? " · ✎ вручную" : ""}</span> ${state}</div>
       ${can ? `<button class="mini" data-action="sh-edit" data-rec="${rid}" title="Изменить характеристики щита">✎</button>` : ""}</div>
     ${edit}
+    ${ui.shEdit === rec.id ? `<div class="chips"><span class="muted small">Руна укрепления:</span>
+      ${[["none", "нет"], ...Object.entries(RU_GRADE)].map(([k, l]) =>
+        `<button class="chip ${(sh.runeGrade || "none") === k ? "on" : ""}" data-sh-rune="${k}" data-rec="${rid}">${esc(l)}</button>`).join("")}
+      ${sh.runeManual ? `<button class="mini" data-sh-rune="" data-rec="${rid}" title="Определять по билду">↺</button>` : ""}</div>` : ""}
     <div class="hpbar small"><div class="fill" style="width:${pct}%"></div><span>ОЗ щита ${sh.cur} / ${sh.hp} · ПП ${sh.bt}</span></div>
     <div class="wrow">
       <button class="${st.raised ? "on" : ""}" data-action="sh-raise" data-rec="${rid}" ${dis || (sh.broken && !st.raised ? "disabled" : "")}
@@ -2475,6 +2479,10 @@ app.addEventListener("click", (ev) => {
     const cur = ui.blast?.[rid] || {};
     ui.blast = { ...ui.blast, [rid]: { ...cur, [o]: ["melee", "two", "sit"].includes(o) ? v === "1" : v || null } };
     return render();
+  }
+  if (d.shRune !== undefined) {
+    return updateRec(d.rec, (s) => { s.shield = { ...s.shield }; if (d.shRune) s.shield.rune = d.shRune; else delete s.shield.rune; },
+      `Руна укрепления щита: ${d.shRune ? (d.shRune === "none" ? "нет" : RU_GRADE[d.shRune]) : "по билду"}`);
   }
   if (d.shPick) {
     return updateRec(d.rec, (s) => { s.shield = { ...s.shield, pick: d.shPick, dmg: 0 }; delete s.shield.cfg; }, `Щит: ${d.shPick}`);

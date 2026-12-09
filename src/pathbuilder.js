@@ -223,7 +223,11 @@ export function computeCharacter(b) {
     skills,
     classDC,
     weapons,
-    armor: (b.armor || []).map((a) => ({ name: a.display || a.name, worn: !!a.worn })),
+    armor: (b.armor || []).map((a) => ({
+      name: a.display || a.name, baseName: a.name, worn: !!a.worn, prof: a.prof || "", pot: num(a.pot),
+      // Всё, где Pathbuilder может указать руну (у щитов — руна укрепления)
+      runeText: [a.display, a.res, a.pot, ...(Array.isArray(a.runes) ? a.runes : [])].filter((x) => x !== undefined && x !== null && x !== "" && x !== 0).map(String),
+    })),
     casters,
     focus,
     focusPoints: num(b.focusPoints),

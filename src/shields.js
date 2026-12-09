@@ -26,7 +26,7 @@ const REINFORCING = {
   minor: [3, 44, 22, 8, 64, 32], lesser: [3, 52, 26, 10, 80, 40], moderate: [3, 64, 32, 13, 104, 52],
   greater: [5, 80, 40, 15, 120, 60], major: [5, 84, 42, 17, 136, 68], supreme: [7, 108, 54, 20, 160, 80],
 };
-const RU_GRADE = { minor: "низшая", lesser: "малая", moderate: "средняя", greater: "большая", major: "высшая", supreme: "превосходная" };
+export const RU_GRADE = { minor: "низшая", lesser: "малая", moderate: "средняя", greater: "большая", major: "высшая", supreme: "превосходная" };
 
 const find = (name) => {
   if (!table || !name) return null;
@@ -46,8 +46,16 @@ function reinforcing(strings) {
 
 /** Все строки билда, где может найтись щит */
 const candidates = (c) => [
-  ...(c.shields || []), ...(c.equipment || []).map((e) => e.name), ...(c.weapons || []).map((w) => w.baseName),
+  ...(c.shields || []), ...(c.armor || []).flatMap((a) => [a.baseName, a.name]),
+  ...(c.equipment || []).map((e) => e.name), ...(c.weapons || []).map((w) => w.baseName),
 ].filter(Boolean).map(String);
+
+/** Строки, где может быть указана руна укрепления */
+const runeStrings = (c) => [
+  ...candidates(c),
+  ...(c.armor || []).flatMap((a) => (a.prof === "shield" || find(a.baseName) ? (a.runeText || []).map((t) => (/reinforcing/i.test(t) ? t : `reinforcing ${t}`)) : [])),
+  ...(c.weapons || []).filter((w) => find(w.baseName)).flatMap((w) => (w.runes || []).map((t) => `reinforcing ${t}`)),
+];
 
 /** Щиты, найденные в билде */
 export const detectShields = (c) => [...new Set(candidates(c).map((n) => find(n)?.[0]).filter(Boolean))];
@@ -61,7 +69,11 @@ export function shieldStats(c, st) {
   const cfg = st?.cfg || {};
   if (!row && !Object.keys(cfg).length) return null;
   let [n, ac, h, hp, bt] = row || [name || "Щит", c.shield || 2, 0, 0, 0];
-  const g = row ? reinforcing(candidates(c)) : null;
+  // У щитов нет руны мощи — число в «pot» у щита считаем степенью руны укрепления
+  const GRADES = Object.keys(REINFORCING);
+  const potShield = (c.armor || []).find((a) => a.pot > 0 && a.pot <= 6 && (a.prof === "shield" || find(a.baseName)));
+  const auto = row ? reinforcing(runeStrings(c)) || (potShield ? GRADES[potShield.pot - 1] : null) : null;
+  const g = st?.rune === "none" ? null : st?.rune && REINFORCING[st.rune] ? st.rune : auto;
   if (g) {
     const [dh, dhp, dbt, mh, mhp, mbt] = REINFORCING[g];
     h = Math.max(h, Math.min(h + dh, mh)); hp = Math.max(hp, Math.min(hp + dhp, mhp)); bt = Math.max(bt, Math.min(bt + dbt, mbt));
@@ -75,7 +87,7 @@ export function shieldStats(c, st) {
     name: n, ac, h, hp, bt, cur, rune: g ? `руна укрепления (${RU_GRADE[g]})` : "",
     broken: hp > 0 && cur <= bt, destroyed: hp > 0 && cur === 0,
     cover: /tower shield/i.test(n), // Укрыться за поднятым башенным щитом: +4
-    edited: !!Object.keys(cfg).length,
+    edited: !!Object.keys(cfg).length, runeGrade: g, runeAuto: auto, runeManual: !!st?.rune,
   };
 }
 
