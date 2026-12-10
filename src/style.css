@@ -265,3 +265,8 @@ button.ref { background: none; border: none; padding: 0; margin: 0; font: inheri
 .comp-edit input { width: 100%; }
 .card.rage.min { padding-top: 6px; padding-bottom: 6px; }
 .card.rage .rage-btns { display: flex; gap: 6px; align-items: center; }
+
+/* Командир */
+.tac-row { flex-wrap: wrap; gap: 4px; }
+.tac-pick { display: inline-flex; gap: 2px; align-items: center; }
+.tac-banner { border-left: 3px solid #c9a227; }

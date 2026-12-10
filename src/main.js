@@ -25,6 +25,7 @@ import { loadShields, COMMON as COMMON_SHIELDS, SHIELD_RU, RU_GRADE, shieldStats
 import { loadHeal, healFormula } from "./heal.js";
 import { loadBulk, bulkSummary, fmtBulk } from "./bulk.js";
 import { companionsOf, KIND_RU as COMP_KIND_RU, familiarStats, parseAttacks, parseSkills } from "./companions.js";
+import { loadTactics, allTactics, tacticInfo, TAC_TRAIT_RU, TIER_RU, tierOpen, FREQ_RU, isCommander, prepMax, squadMax, folioOf } from "./commander.js";
 import { situationToggles, precisionFor, parseCustom } from "./precision.js";
 import { INSTINCTS, canRage, detectInstinct, rageDamage, rageTemp, rageSelfDamage, isRangedWeapon, rageFeatures } from "./barbarian.js";
 
@@ -541,7 +542,7 @@ function renderAsk() {
 // ---------- отрисовка ----------
 const TABS = [
   ["main", "Лист"], ["skills", "Навыки"], ["attacks", "Атаки"], ["kin", "Импульсы"], ["spells", "Магия"],
-  ["feats", "Черты"], ["gear", "Вещи"], ["comp", "Спутники"], ["history", "История"], ["combat", "Бой"], ["party", "Группа"], ["chars", "⚙"],
+  ["tac", "Тактики"], ["feats", "Черты"], ["gear", "Вещи"], ["comp", "Спутники"], ["history", "История"], ["combat", "Бой"], ["party", "Группа"], ["chars", "⚙"],
 ];
 
 function render() {
@@ -550,11 +551,12 @@ function render() {
   const c = sheetOf(rec);
   const scroll = document.querySelector(".content")?.scrollTop || 0;
   const refScroll = document.querySelector(".ref-body")?.scrollTop || 0;
-  const sheetTabs = new Set(["main", "skills", "attacks", "kin", "spells", "feats", "gear", "comp", "history"]);
+  const sheetTabs = new Set(["main", "skills", "attacks", "kin", "tac", "spells", "feats", "gear", "comp", "history"]);
   if (sheetTabs.has(ui.tab) && !c) ui.tab = rec ? "main" : "chars";
   const tabs = TABS.filter(([k]) => c || !sheetTabs.has(k))
     .filter(([k]) => k !== "kin" || (c && isKineticist(c)))
     .filter(([k]) => k !== "spells" || (c && (c.casters.length || c.focus.length)))
+    .filter(([k]) => k !== "tac" || (c && (isCommander(c) || folioOf(c, rec.st).list.length)))
     .filter(([k]) => k !== "comp" || (c && (companionsOf(c, rec.st).length || hasFeat(c, /familiar|companion|eidolon/i) || ui.tab === "comp")))
     .map(([k, l]) => `<button class="tab ${ui.tab === k ? "on" : ""}" data-tab="${k}" ${k === "chars" ? `title="Персонажи"` : ""}>${l}</button>`)
     .join("");
@@ -572,6 +574,7 @@ function render() {
   else if (ui.tab === "history") body = renderHistory(rec);
   else if (ui.tab === "gear") body = renderGear(c, rec);
   else if (ui.tab === "comp") body = renderCompanions(c, rec);
+  else if (ui.tab === "tac") body = renderTactics(c, rec);
   else body = renderMain(c, rec.st);
 
   app.innerHTML = `
@@ -640,6 +643,7 @@ function partyCard(rec) {
       <span class="pill">КС ${p.classDC}</span><span class="pill">${p.speed} фт</span><span class="pill">Героя: ${rec.st.hero ?? 1}</span>
       ${rec.st.rage ? `<span class="pill rage-pill">🔥 ярость</span>` : ""}
       ${rec.st.shield?.raised ? `<span class="pill">🛡 щит поднят</span>` : ""}
+      ${isCommander(charOf(rec)) && rec.st.tac?.banner !== false ? `<span class="pill" title="Аура 30 фт: +1 статуса к Воле и КС против страха">🚩 знамя</span>` : ""}
       ${exploreOf(rec) ? `<span class="pill">🧭 ${esc(EXPLORE[exploreOf(rec)].ru)}</span>` : ""}
     </div>${renderCondBar(rec, "party")}${luckHtml(rec.id)}</div>`;
 }
@@ -864,6 +868,87 @@ function kinInfo(rec, c) {
   };
 }
 
+// ---------- командир: тактики ----------
+function renderTactics(c, rec) {
+  const st = rec.st;
+  const tac = st.tac || {};
+  const rid = esc(rec.id);
+  const can = canEditConds(rec);
+  const dis = can ? "" : "disabled";
+  const folio = folioOf(c, st);
+  const prep = (tac.prep || []).filter((n) => folio.list.includes(n));
+  const pmax = prepMax(c), smax = squadMax(c);
+  const squad = (tac.squad || []).filter((id) => roster[id] && id !== rec.id);
+  const banner = tac.banner !== false;
+  const myTurn = combat && inCombat(rec) && combat.turn === "c:" + rec.id && st.act?.enc === combat.id;
+  const usedRound = st.tacRound && combat && st.tacRound.enc === combat.id && st.tacRound.round === combat.round;
+
+  const bannerCard = `<div class="card tac-banner"><div class="title-row"><div>${refBtn("Commander's Banner", { kind: "feature", label: "🚩 Знамя командира" })}
+      <span class="muted small">${banner ? "аура 30 фт: вы и союзники +1 статуса к Воле и КС против страха" : "убрано — аура не действует"}</span></div>
+      <button class="mini ${banner ? "on" : ""}" data-action="tac-banner" data-rec="${rid}" ${dis}>${banner ? "Поднято" : "Убрано"}</button></div>
+    <div class="muted small">КС класса ${c.classDC} · ${refBtn("Drilled Reactions", { kind: "feature", label: "Тренированные реакции" })}: раз в раунд одному отрядному — доп. реакция на эту тактику</div></div>`;
+
+  const others = Object.values(roster).filter((r) => r.id !== rec.id && r.sum);
+  const squadCard = `<div class="card"><div class="wname">Отряд <span class="muted small">${squad.length} / ${smax} (2 + Интеллект; вы — всегда)</span></div>
+    <div class="chips">${others.map((r) => `<button class="chip ${squad.includes(r.id) ? "on" : ""}" data-tac-squad="${rid}|${esc(r.id)}" ${dis || (!squad.includes(r.id) && squad.length >= smax ? "disabled" : "")}>${esc(r.name)}</button>`).join("") || `<span class="muted small">В комнате нет других персонажей</span>`}</div>
+    <div class="muted small">Один персонаж может откликнуться только на одну тактику за раунд.</div></div>`;
+
+  const row = (n) => {
+    const t = tacticInfo(n) || { name: n, a: null, tier: "", freq: "", traits: [] };
+    const daily = /day/.test(t.freq);
+    const spent = daily && st.tacUsed?.[n];
+    const need = typeof t.a === "number" ? t.a : 0;
+    const left = myTurn ? st.act.max - st.act.used : null;
+    return `<div class="feat tac-row ${spent ? "dim" : ""}">
+      <span class="act-g">${actionsGlyph(t.a)}</span> ${refBtn(n, { kind: "action" })}
+      ${t.traits.map((x) => `<span class="trait small">${esc(TAC_TRAIT_RU[x] || TRAIT_RU?.[x] || x)}</span>`).join("")}
+      ${t.freq ? `<span class="pill small">${esc(FREQ_RU(t.freq))}${spent ? " · использовано" : ""}</span>` : ""}
+      <span class="sp"></span>
+      <button class="mini" data-tac-use="${rid}|${esc(n)}" ${dis || (spent ? "disabled" : "")}
+        title="${myTurn && left < need ? `Не хватает действий (${left} из ${need})` : "Подать сигнал отряду"}">Сигнал</button></div>`;
+  };
+  const prepCard = `<div class="card"><div class="wname">Подготовленные тактики <span class="muted small">${prep.length} / ${pmax}</span>
+      ${usedRound ? `<span class="pill small">в этом раунде: ${esc(st.tacRound.name)}</span>` : ""}</div>
+    ${prep.map(row).join("") || `<span class="muted small">Отметьте тактики в фолианте ниже (меняются за 10 минут тренировки).</span>`}</div>`;
+
+  const open = ui.folioOpen === rec.id;
+  const byTier = ["mobility", "offensive", "expert", "master", "legendary"].map((tier) => {
+    const list = allTactics().filter((t) => t.tier === tier && (tierOpen(c, tier) || folio.list.includes(t.name)));
+    if (!list.length) return "";
+    return `<div class="muted small">${esc(TIER_RU[tier])}</div><div class="chips">${list.map((t) => {
+      const inF = folio.list.includes(t.name), isP = prep.includes(t.name);
+      return `<span class="tac-pick">
+        <button class="chip ${inF ? "on" : ""}" data-tac-folio="${rid}|${esc(t.name)}" ${dis} title="${inF ? "В фолианте" : "Добавить в фолиант"}${folio.fromBuild.has(t.name) ? " (из билда)" : ""}">${esc(t.name)}${folio.fromBuild.has(t.name) ? " •" : ""}</button>
+        ${inF ? `<button class="mini ${isP ? "on" : ""}" data-tac-prep="${rid}|${esc(t.name)}" ${dis || (!isP && prep.length >= pmax ? "disabled" : "")} title="Подготовить на сегодня">${isP ? "✓" : "+"}</button>` : ""}</span>`;
+    }).join("")}</div>`;
+  }).join("");
+  const folioCard = `<div class="card"><div class="title-row"><div class="wname">📖 Фолиант <span class="muted small">${folio.list.length} тактик</span></div>
+      <button class="mini" data-action="tac-folio-open" data-rec="${rid}">${open ? "Скрыть" : "Изменить"}</button></div>
+    ${open ? `${byTier}<div class="muted small">• — найдено в билде. Фолиант: 5 тактик на 1 ур., +2 на 7, 15 и 19 ур. Подготовить: 3 / 4 / 5 / 6.</div>`
+      : `<div class="chips">${folio.list.map((n) => `<span class="pill small">${esc(n)}</span>`).join("") || `<span class="muted small">Пусто — нажмите «Изменить».</span>`}</div>`}</div>`;
+  return bannerCard + prepCard + squadCard + folioCard;
+}
+
+function useTactic(id, name) {
+  const rec = roster[id];
+  const c = sheetOf(rec);
+  const t = tacticInfo(name) || { a: null, freq: "", traits: [] };
+  const need = typeof t.a === "number" ? t.a : 0;
+  const myTurn = combat && inCombat(rec) && combat.turn === "c:" + rec.id && rec.st.act?.enc === combat.id;
+  if (myTurn && rec.st.act.max - rec.st.act.used < need) return notify(`Не хватает действий: нужно ${need}`, "WARNING");
+  const squad = (rec.st.tac?.squad || []).filter((x) => roster[x]);
+  oneWrite(() => {
+    updateRec(id, (s) => {
+      if (myTurn && need) s.act = { ...s.act, used: Math.min(s.act.max, s.act.used + need) };
+      if (/day/.test(t.freq)) s.tacUsed = { ...s.tacUsed, [name]: 1 };
+      if (combat) s.tacRound = { enc: combat.id, round: combat.round, name };
+    }, `Тактика: ${name}`);
+  });
+  const names = [rec.name + " (сам)", ...squad.map((x) => roster[x].name)];
+  const brandish = t.traits.includes("brandish");
+  sendRollFor(rec, `🚩 ${rec.name}: тактика «${name}»${need ? ` (${need} д.)` : ""} — сигнал отряду: ${names.join(", ")}.${brandish ? " Взмах знаменем: нужно держать знамя." : ""} Каждый откликается не больше чем на одну тактику за раунд; одному можно дать доп. реакцию (Тренированные реакции). КС класса ${c.classDC}`, "WARNING");
+}
+
 // ---------- спутники ----------
 const COMP_FIELDS = [["ac", "КБ"], ["hp", "ОЗ"], ["per", "Восприятие"], ["fort", "Стойкость"], ["ref", "Реакция"], ["will", "Воля"], ["speed", "Скорость"]];
 
@@ -1028,6 +1113,7 @@ function medicine(id, kind) {
 // ---------- щит ----------
 loadShields(() => { try { render(); } catch { /* интерфейс ещё не готов */ } });
 loadBulk(() => { try { render(); } catch { /* интерфейс ещё не готов */ } });
+loadTactics(() => { try { render(); } catch { /* интерфейс ещё не готов */ } });
 loadHeal(() => { try { render(); } catch { /* интерфейс ещё не готов */ } });
 
 /** Поднятый щит: обстоятельственный бонус к КБ */
@@ -2816,6 +2902,30 @@ app.addEventListener("click", (ev) => {
   if (d.npcHide) return setCombat({ ...combat, npcs: combat.npcs.map((n) => (n.id === d.npcHide ? { ...n, hidden: !n.hidden } : n)) });
   if (d.partyView) { ui.partyView = d.partyView; return render(); }
   if (d.heal) return drinkHeal(d.rec, d.heal);
+  if (d.tacUse) { const [rid, n] = d.tacUse.split("|"); return useTactic(rid, n); }
+  if (d.tacSquad || d.tacFolio || d.tacPrep) {
+    const [rid, v] = (d.tacSquad || d.tacFolio || d.tacPrep).split("|");
+    const rec = roster[rid];
+    const c = charOf(rec);
+    const folio = folioOf(c, rec.st);
+    return updateRec(rid, (s) => {
+      const tac = { folio: [], drop: [], prep: [], squad: [], ...s.tac };
+      const tog = (arr, x) => (arr.includes(x) ? arr.filter((y) => y !== x) : [...arr, x]);
+      if (d.tacSquad) tac.squad = tog(tac.squad, v);
+      if (d.tacPrep) tac.prep = tog(tac.prep, v);
+      if (d.tacFolio) {
+        if (folio.list.includes(v)) {
+          if (folio.fromBuild.has(v)) tac.drop = [...new Set([...tac.drop, v])];
+          tac.folio = tac.folio.filter((y) => y !== v);
+          tac.prep = tac.prep.filter((y) => y !== v);
+        } else {
+          tac.drop = tac.drop.filter((y) => y !== v);
+          if (!folio.fromBuild.has(v)) tac.folio = [...tac.folio, v];
+        }
+      }
+      s.tac = tac;
+    }, d.tacSquad ? `Отряд: ${roster[v]?.name}` : d.tacPrep ? `Подготовка тактики: ${v}` : `Фолиант: ${v}`);
+  }
   if (d.explore) {
     const [rid, k] = d.explore.split("|");
     const cur = roster[rid]?.st?.explore;
@@ -2938,7 +3048,7 @@ app.addEventListener("click", (ev) => {
         s.conds ||= {};
         delete s.conds.fatigued;
         for (const k of ["doomed", "drained"]) { if (s.conds[k] > 1) s.conds[k] -= 1; else delete s.conds[k]; }
-        s.hp = effSummary(r).hpMax; s.temp = 0; s.slotsUsed = {}; s.focusUsed = 0; delete s.bmImm;
+        s.hp = effSummary(r).hpMax; s.temp = 0; s.slotsUsed = {}; s.focusUsed = 0; delete s.bmImm; delete s.tacUsed;
       }, "Длительный отдых: ОЗ, ячейки и фокус восстановлены; Утомление снято, Обречён и Истощение −1");
       return notify("Длительный отдых: ОЗ, ячейки и фокус восстановлены", "SUCCESS");
     case "refocus":
@@ -3039,6 +3149,8 @@ app.addEventListener("click", (ev) => {
       ui.wbEdit = null;
       return updateState((s) => { s.wb = { ...s.wb, [w.baseName]: [...(s.wb?.[w.baseName] || []), v] }; }, `Свой бонус к урону ${w.name}: ${v}`);
     }
+    case "tac-banner": return updateRec(d.rec, (s) => { s.tac = { ...s.tac, banner: s.tac?.banner === false }; }, "Знамя командира");
+    case "tac-folio-open": ui.folioOpen = ui.folioOpen === d.rec ? null : d.rec; return render();
     case "rage-fold": localStorage.setItem("pf2-rage-min", rageMin() ? "0" : "1"); return render();
     case "rage-start": return startRage(d.rec);
     case "rage-end": return endRage(d.rec);

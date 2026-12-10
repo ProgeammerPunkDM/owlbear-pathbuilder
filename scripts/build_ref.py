@@ -89,6 +89,7 @@ for f in sorted(glob.glob(os.path.join(os.path.dirname(__file__), "ru", "*.json"
 PC = ("Pathfinder Player Core", "Pathfinder Player Core 2")
 todo = []
 entries = collections.defaultdict(list)
+TACTICS = {}  # тактики командира: название → [действия, уровень доступа, частота, признаки]
 BULK = {}  # вес предметов: название → вес (0.1 = L)
 HEAL = {}  # лечащие расходники: название → формула
 SHIELDS = {}  # щиты: [название, бонус КБ, твёрдость, ОЗ, порог поломки]
@@ -132,6 +133,12 @@ for pack, kind in PACKS.items():
                 e["hi"] = {"i": h.get("interval", 1), "d": list(h["damage"].values())}
             if "cantrip" in tr.get("value", []): e["ct"] = 1
             if "focus" in tr.get("value", []): e["fo"] = 1
+        if kind == "action" and "tactic" in (tr.get("value") or []):
+            tags = (tr.get("otherTags") or [])
+            tier = next((t.replace("commander-", "").replace("-tactic", "") for t in tags if t.startswith("commander-")), "offensive")
+            fq = s.get("frequency") or {}
+            TACTICS[d["name"]] = [(s.get("actions") or {}).get("value") or (s.get("actionType") or {}).get("value"), tier,
+                                  f'{fq.get("max", 1)}/{fq.get("per")}' if fq.get("per") else "", [t for t in tr["value"] if t not in ("commander", "tactic")]]
         dmg = s.get("damage") if isinstance(s.get("damage"), dict) else None
         if kind == "item" and d.get("type") == "consumable" and dmg and dmg.get("kind") == "healing" and dmg.get("formula"):
             HEAL[norm(d["name"])] = [d["name"], dmg["formula"]]
@@ -175,6 +182,7 @@ for key, list_ in entries.items():
     txt = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     total += len(txt)
     open(os.path.join(OUT, key + ".json"), "w").write(txt)
+json.dump(TACTICS, open(os.path.join(OUT, "tactics.json"), "w"), ensure_ascii=False, separators=(",", ":"))
 json.dump(BULK, open(os.path.join(OUT, "bulk.json"), "w"), separators=(",", ":"))
 json.dump(HEAL, open(os.path.join(OUT, "heal.json"), "w"), ensure_ascii=False, separators=(",", ":"))
 json.dump(SHIELDS, open(os.path.join(OUT, "shields.json"), "w"), ensure_ascii=False, separators=(",", ":"))
