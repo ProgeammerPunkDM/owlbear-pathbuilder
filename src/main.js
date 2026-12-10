@@ -2540,13 +2540,14 @@ function renderFA(c, rec) {
   const skills = Object.entries(fa.skills || {})
     .map(([k, r]) => `<span class="pill">${esc(skillLabel(k))}: ${PROF_NAMES[r]} <button class="x" data-fa-skill-del="${esc(k)}" title="Убрать">×</button></span>`)
     .join(" ");
-  const opts = c.skills.map((sk) => `<option value="${esc(sk.key)}">${esc(sk.label)}</option>`).join("");
+  const opts = `<option value="" selected>— архетип не даёт навыка —</option>` +
+    c.skills.map((sk) => `<option value="${esc(sk.key)}">${esc(sk.label)}</option>`).join("");
   return `<div class="card fa">
     <div class="wname">Свободный архетип</div>
     <div class="muted small">Дополнительная черта архетипа на каждом чётном уровне. Эффекты черт (броня, заклинания)
       не считаются автоматически — владение навыками от посвящения добавьте ниже.</div>
     ${slots || `<span class="muted small">Первая ячейка — на 2 уровне.</span>`}
-    <div class="wname small">Владение навыками от архетипа</div>
+    <div class="wname small">Владение навыками от архетипа <span class="muted small">(необязательно)</span></div>
     <div class="pills">${skills || `<span class="muted small">нет</span>`}</div>
     <div class="custom">
       <select id="faSkill">${opts}</select>
@@ -3077,6 +3078,7 @@ app.addEventListener("click", (ev) => {
     case "admin-forget": localStorage.removeItem(ADMIN_KEY); ui.adminMsg = ""; return render();
     case "fa-skill-add": {
       const key = document.getElementById("faSkill").value;
+      if (!key) return notify("Навык не выбран — ничего не добавлено. Если архетип не даёт навыка, здесь ничего делать не нужно.", "INFO");
       const rank = Number(document.getElementById("faRank").value);
       return updateState((s, r) => { r.fa ||= {}; r.fa.skills ||= {}; r.fa.skills[key] = rank; },
         `Свободный архетип: ${skillLabel(key)} — ${PROF_NAMES[rank]}`);
