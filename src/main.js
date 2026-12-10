@@ -23,6 +23,9 @@ import {
 import { combatants, startTurnActions, condText } from "./combat.js";
 import { loadShields, COMMON as COMMON_SHIELDS, SHIELD_RU, RU_GRADE, shieldStats, shieldAcBonus, blockSplit, hasShieldBlock, detectShields, shieldKnown } from "./shields.js";
 import { loadHeal, healFormula } from "./heal.js";
+import { loadBulk, bulkSummary, fmtBulk } from "./bulk.js";
+import { companionsOf, KIND_RU as COMP_KIND_RU, familiarStats, parseAttacks, parseSkills } from "./companions.js";
+import { situationToggles, precisionFor, parseCustom } from "./precision.js";
 import { INSTINCTS, canRage, detectInstinct, rageDamage, rageTemp, rageSelfDamage, isRangedWeapon, rageFeatures } from "./barbarian.js";
 
 // ?token=<id> — окно открыто из контекстного меню токена
@@ -67,7 +70,16 @@ function charOf(rec) {
   return c;
 }
 /** Лист с учётом состояний (все числа уже со штрафами) */
-const sheetOf = (rec) => shieldAdjust(rageAdjust(kinAdjust(applyConditions(charOf(rec), rec?.st?.conds), rec), rec), rec);
+const sheetOf = (rec) => shieldAdjust(rageAdjust(kinAdjust(applyConditions(charOf(rec), condsOf(rec)), rec), rec), rec);
+/** Состояния персонажа + «Перегружен» от нагрузки (не сохраняется, считается на лету) */
+function condsOf(rec) {
+  const conds = rec?.st?.conds;
+  if (!rec || rec.st?.bulkOff) return conds;
+  const c = charOf(rec);
+  const b = c && bulkSummary(c, gearList(c, rec));
+  if (!b || b.state === "ok" || conds?.encumbered) return conds;
+  return { ...conds, encumbered: 1 };
+}
 const activeChar = () => sheetOf(activeRec());
 
 // ---------- метаданные комнаты ----------
@@ -509,7 +521,7 @@ function renderAsk() {
 // ---------- отрисовка ----------
 const TABS = [
   ["main", "Лист"], ["skills", "Навыки"], ["attacks", "Атаки"], ["kin", "Импульсы"], ["spells", "Магия"],
-  ["feats", "Черты"], ["gear", "Вещи"], ["history", "История"], ["combat", "Бой"], ["party", "Группа"], ["chars", "⚙"],
+  ["feats", "Черты"], ["gear", "Вещи"], ["comp", "Спутники"], ["history", "История"], ["combat", "Бой"], ["party", "Группа"], ["chars", "⚙"],
 ];
 
 function render() {
@@ -518,11 +530,12 @@ function render() {
   const c = sheetOf(rec);
   const scroll = document.querySelector(".content")?.scrollTop || 0;
   const refScroll = document.querySelector(".ref-body")?.scrollTop || 0;
-  const sheetTabs = new Set(["main", "skills", "attacks", "kin", "spells", "feats", "gear", "history"]);
+  const sheetTabs = new Set(["main", "skills", "attacks", "kin", "spells", "feats", "gear", "comp", "history"]);
   if (sheetTabs.has(ui.tab) && !c) ui.tab = rec ? "main" : "chars";
   const tabs = TABS.filter(([k]) => c || !sheetTabs.has(k))
     .filter(([k]) => k !== "kin" || (c && isKineticist(c)))
     .filter(([k]) => k !== "spells" || (c && (c.casters.length || c.focus.length)))
+    .filter(([k]) => k !== "comp" || (c && (companionsOf(c, rec.st).length || hasFeat(c, /familiar|companion|eidolon/i) || ui.tab === "comp")))
     .map(([k, l]) => `<button class="tab ${ui.tab === k ? "on" : ""}" data-tab="${k}" ${k === "chars" ? `title="Персонажи"` : ""}>${l}</button>`)
     .join("");
 
@@ -532,12 +545,13 @@ function render() {
   else if (ui.tab === "combat") body = renderCombat();
   else if (!c) body = renderWaiting(rec);
   else if (ui.tab === "skills") body = renderSkills(c);
-  else if (ui.tab === "attacks") body = renderAttacks(c, rec);
+  else if (ui.tab === "attacks") body = renderSituation(c, rec) + renderAttacks(c, rec);
   else if (ui.tab === "kin") body = renderKin(c, rec);
   else if (ui.tab === "spells") body = renderSpells(c, rec.st);
   else if (ui.tab === "feats") body = renderFeats(c, rec);
   else if (ui.tab === "history") body = renderHistory(rec);
   else if (ui.tab === "gear") body = renderGear(c, rec);
+  else if (ui.tab === "comp") body = renderCompanions(c, rec);
   else body = renderMain(c, rec.st);
 
   app.innerHTML = `
@@ -579,7 +593,7 @@ function effSummary(rec) {
   return sb ? { ...base, ac: base.ac + sb } : base;
 }
 function effSummaryConds(rec) {
-  const s = rec.sum, conds = rec.st?.conds;
+  const s = rec.sum, conds = condsOf(rec);
   if (!conds || !Object.keys(conds).length) return s;
   const pen = (kind, ability) => penalties(conds, { kind, ability }).total;
   const drained = Number(expand(conds).drained) || 0;
@@ -606,6 +620,7 @@ function partyCard(rec) {
       <span class="pill">КС ${p.classDC}</span><span class="pill">${p.speed} фт</span><span class="pill">Героя: ${rec.st.hero ?? 1}</span>
       ${rec.st.rage ? `<span class="pill rage-pill">🔥 ярость</span>` : ""}
       ${rec.st.shield?.raised ? `<span class="pill">🛡 щит поднят</span>` : ""}
+      ${exploreOf(rec) ? `<span class="pill">🧭 ${esc(EXPLORE[exploreOf(rec)].ru)}</span>` : ""}
     </div>${renderCondBar(rec, "party")}${luckHtml(rec.id)}</div>`;
 }
 
@@ -759,9 +774,11 @@ function renderMain(c, e) {
     </div>
     <div class="row3">${saves}</div>
     ${renderShield(c, activeRec())}
+    ${renderMedicine(c, activeRec())}
+    ${renderExplore(activeRec())}
     <div class="row3">
       <div class="big"><div class="v">${c.classDC}</div><div class="l">КС класса</div></div>
-      <button class="big" data-roll="Инициатива (Восприятие)" data-mod="${c.perception.value}"><div class="v">⚔</div><div class="l">Инициатива</div></button>
+      <button class="big" data-action="init-sheet"><div class="v">⚔</div><div class="l">Инициатива</div></button>
       <div class="big"><div class="v hero">
         <button class="mini" data-action="hero-" >−</button>${hero}<button class="mini" data-action="hero+">+</button>
       </div><div class="l">Очки героя</div></div>
@@ -827,8 +844,165 @@ function kinInfo(rec, c) {
   };
 }
 
+// ---------- спутники ----------
+const COMP_FIELDS = [["ac", "КБ"], ["hp", "ОЗ"], ["per", "Восприятие"], ["fort", "Стойкость"], ["ref", "Реакция"], ["will", "Воля"], ["speed", "Скорость"]];
+
+function compStats(c, rec, x) {
+  const cfg = rec.st.comp?.[x.key]?.cfg || {};
+  const base = x.kind === "familiar" ? familiarStats(c) : {};
+  const out = { ...base };
+  for (const [k, v] of Object.entries(cfg)) if (v !== "" && v !== null && v !== undefined) out[k] = v;
+  return out;
+}
+
+function renderCompanions(c, rec) {
+  const list = companionsOf(c, rec.st);
+  const can = canEditConds(rec);
+  const rid = esc(rec.id);
+  const dis = can ? "" : "disabled";
+  const cards = list.map((x, i) => {
+    const st = compStats(c, rec, x);
+    const state = rec.st.comp?.[x.key] || {};
+    const hpMax = Number(st.hp) || 0;
+    const cur = Math.max(0, hpMax - (state.dmg || 0));
+    const pct = hpMax ? (cur / hpMax) * 100 : 0;
+    const ck = esc(x.key);
+    const nm = esc(x.name);
+    const has = (k) => st[k] !== undefined && st[k] !== "";
+    const rollBtn = (label, v) => has(v) ? `<button class="stat" data-roll="${nm}: ${esc(label)}" data-mod="${Number(st[v])}"><div class="v">${fmtMod(Number(st[v]))}</div><div class="l">${esc(label)}</div></button>` : "";
+    const atks = parseAttacks(st.attacks).map((a) => {
+      if (a.atk === null) return `<div class="muted small">${esc(a.name)}</div>`;
+      const map = a.agile ? [0, -4, -8] : [0, -5, -10];
+      return `<div class="wrow"><b class="small">${esc(a.name)}</b>
+        ${map.map((p, k) => `<button data-roll="${nm}: ${esc(a.name)}${k ? ` (${k + 1}-я)` : ""}" data-mod="${a.atk + p}">${fmtMod(a.atk + p)}</button>`).join("")}
+        ${a.dmg ? `<button class="dmg" data-kroll="${esc(a.dmg)}" data-kname="${nm}: ${esc(a.name)}">${esc(a.dmg)}</button>
+          <button class="dmg crit" data-kroll="${esc(a.dmg)}" data-kname="${nm}: ${esc(a.name)}" data-crit="1">×2</button>` : ""}
+        ${a.rest ? `<span class="muted small">${esc(a.rest)}</span>` : ""}</div>`;
+    }).join("");
+    const skills = parseSkills(st.skills).map((k) => `<button class="mini" data-roll="${nm}: ${esc(k.name)}" data-mod="${k.mod}">${esc(k.name)} ${fmtMod(k.mod)}</button>`).join(" ");
+    const empty = x.kind !== "familiar" && !hpMax && !has("ac");
+    const editing = ui.compEdit === x.key || (empty && can);
+    const cfg = state.cfg || {};
+    const edit = editing && can ? `<div class="comp-edit">
+        ${COMP_FIELDS.map(([k, l]) => `<label>${l}<input type="number" id="cf-${i}-${k}" value="${esc(cfg[k] ?? "")}" placeholder="${esc(x.kind === "familiar" ? st[k] ?? "" : "")}"></label>`).join("")}
+        <label class="wide">Атаки<input id="cf-${i}-attacks" value="${esc(cfg.attacks ?? "")}" placeholder="Челюсти +9 1d8+4 колющий, agile; Коготь +9 1d6+4"></label>
+        <label class="wide">Навыки<input id="cf-${i}-skills" value="${esc(cfg.skills ?? "")}" placeholder="Атлетика +7; Скрытность +9"></label>
+        <button data-action="comp-save" data-comp="${ck}" data-i="${i}" data-rec="${rid}">Сохранить</button>
+        ${empty ? `<div class="muted small">Pathbuilder не передаёт характеристики спутника — перепишите их один раз из Pathbuilder (вкладка Pets / Companions).</div>` : ""}
+      </div>` : "";
+    return `<div class="card comp">
+      <div class="title-row"><div><b>${x.kind === "familiar" ? "🐈‍⬛" : x.kind === "animal" ? "🐺" : "✦"} ${nm}</b>
+        <span class="muted small">${esc(COMP_KIND_RU[x.kind])}${x.detail ? ` · ${esc(x.detail)}` : ""}${x.kind === "familiar" ? " · считается от хозяина" : ""}</span></div>
+        <div>${can ? `<button class="mini" data-action="comp-edit" data-comp="${ck}" title="Характеристики">✎</button>` : ""}
+          ${can && x.from === "manual" ? `<button class="mini" data-action="comp-del" data-comp="${ck}" data-rec="${rid}" title="Убрать">×</button>` : ""}</div></div>
+      ${edit}
+      ${hpMax ? `<div class="hp"><div class="hpbar small"><div class="fill" style="width:${pct}%"></div><span>ОЗ ${cur} / ${hpMax}</span></div>
+        <input type="number" class="hpinput" id="cd-${i}" placeholder="±">
+        <button data-action="comp-dmg" data-comp="${ck}" data-i="${i}" data-rec="${rid}" ${dis} title="Урон">−</button>
+        <button data-action="comp-heal" data-comp="${ck}" data-i="${i}" data-rec="${rid}" ${dis} title="Лечение">+</button></div>` : ""}
+      <div class="row3">${has("ac") ? `<div class="big"><div class="v">${Number(st.ac)}</div><div class="l">КБ</div></div>` : ""}
+        ${rollBtn("Восприятие", "per")}${has("speed") ? `<div class="big"><div class="v">${Number(st.speed)}</div><div class="l">Скорость, фт</div></div>` : ""}</div>
+      <div class="row3">${rollBtn("Стойкость", "fort")}${rollBtn("Реакция", "ref")}${rollBtn("Воля", "will")}</div>
+      ${skills ? `<div class="wrow">${skills}</div>` : ""}
+      ${atks}
+      ${x.abilities.length ? `<div class="traits">${x.abilities.map((a) => refBtn(a, { kind: "feat", cls: "trait" })).join("")}</div>` : ""}
+    </div>`;
+  }).join("");
+  const add = can ? `<div class="card"><div class="custom"><input id="compName" placeholder="Имя спутника"/>
+      <select id="compKind"><option value="animal">Спутник-животное</option><option value="familiar">Фамильяр</option><option value="other">Другой</option></select>
+      <button data-action="comp-add" data-rec="${rid}">Добавить</button></div></div>` : "";
+  return (cards || `<p class="muted">В экспорте Pathbuilder спутников нет — добавьте вручную.</p>`) + add;
+}
+
+function compHp(id, key, i, sign) {
+  const n = Math.abs(parseInt(document.getElementById("cd-" + i)?.value, 10));
+  const rec = roster[id];
+  const c = sheetOf(rec);
+  const x = companionsOf(c, rec.st).find((y) => y.key === key);
+  if (!n || !x) return;
+  const max = Number(compStats(c, rec, x).hp) || 0;
+  let before, after;
+  updateRec(id, (s) => {
+    s.comp = { ...s.comp };
+    const cur = { ...(s.comp[key] || {}) };
+    before = max - (cur.dmg || 0);
+    cur.dmg = Math.max(0, Math.min(max, (cur.dmg || 0) + sign * n));
+    after = max - cur.dmg;
+    s.comp[key] = cur;
+  }, () => `${x.name}: ${sign > 0 ? "урон" : "лечение"} ${n}, ОЗ ${before} → ${after}`);
+  sendRollFor(rec, `${x.name} (${rec.name}): ${sign > 0 ? "урон" : "лечение"} ${n} · ОЗ ${before} → ${after}/${max}${after === 0 ? " — без сознания" : ""}`);
+}
+
+// ---------- медицина: Лечение ран, Боевая медицина ----------
+// [КС, бонус к лечению, нужный ранг владения Медициной]
+const MED_DC = [[15, 0, 2], [20, 10, 4], [30, 30, 6], [40, 50, 8]];
+const hasFeat = (c, re) => [...(c.specials || []), ...(c.feats || []).map((f) => f.name)].some((n) => re.test(String(n).trim()));
+const DEGREE_RU = ["критический провал", "провал", "успех", "критический успех"];
+function degreeOf(d20, total, dc) {
+  let g = total >= dc + 10 ? 3 : total >= dc ? 2 : total <= dc - 10 ? 0 : 1;
+  if (d20 === 20) g = Math.min(3, g + 1);
+  if (d20 === 1) g = Math.max(0, g - 1);
+  return g;
+}
+
+function renderMedicine(c, rec) {
+  const med = c.skills.find((x) => x.key === "medicine");
+  if (!med || med.rank < 2) return "";
+  const rid = esc(rec.id);
+  const can = canEditConds(rec);
+  const dis = can ? "" : "disabled";
+  const dc = ui.medDc?.[rec.id] || 15;
+  const target = roster[ui.medTarget?.[rec.id]] ? ui.medTarget[rec.id] : rec.id;
+  const bm = hasFeat(c, /^battle medicine$/i);
+  const dcChips = MED_DC.filter(([, , r]) => med.rank >= r).map(([d, b]) =>
+    `<button class="chip ${dc === d ? "on" : ""}" data-med-dc="${rid}|${d}" ${dis} title="${b ? `+${b} к лечению` : "обучен"}">КС ${d}</button>`).join("");
+  const targets = Object.values(roster).filter((r) => r.sum).map((r) =>
+    `<option value="${esc(r.id)}" ${r.id === target ? "selected" : ""}>${esc(r.name)}${r.id === rec.id ? " (сам)" : ""} — ОЗ ${r.st.hp}/${effSummary(r).hpMax}</option>`).join("");
+  const imm = (roster[target]?.st?.bmImm || []).includes(rec.id);
+  return `<div class="card med"><div class="wname">⚕ Медицина <span class="muted small">${fmtMod(med.value)}</span></div>
+    <div class="chips">${dcChips}</div>
+    <div class="custom"><select data-med-target="${rid}" ${dis}>${targets}</select></div>
+    <div class="wrow">
+      <button data-action="med-tw" data-rec="${rid}" ${dis} title="10 минут, нужны инструменты целителя. Успех 2d8, крит. успех 4d8 (+ бонус КС), крит. провал — 1d8 урона. После — иммунитет на 1 час.">🩹 Лечение ран</button>
+      ${bm ? `<button data-action="med-bm" data-rec="${rid}" ${dis || (imm ? "disabled" : "")} title="◆◆ Боевая медицина: то же лечение, но цель получает иммунитет к вашей Боевой медицине на день">◆◆ Боевая медицина${imm ? " (иммунитет)" : ""}</button>` : ""}
+    </div></div>`;
+}
+
+function medicine(id, kind) {
+  const rec = roster[id];
+  const c = sheetOf(rec);
+  const med = c?.skills.find((x) => x.key === "medicine");
+  if (!med) return;
+  const dc = ui.medDc?.[id] || 15;
+  const bonus = MED_DC.find(([d]) => d === dc)?.[1] || 0;
+  const tid = roster[ui.medTarget?.[id]] ? ui.medTarget[id] : id;
+  const target = roster[tid];
+  const name = kind === "bm" ? "Боевая медицина" : "Лечение ран";
+  if (kind === "bm" && (target.st.bmImm || []).includes(id)) return notify(`${target.name} уже получал вашу Боевую медицину сегодня`, "WARNING");
+  const d20 = rollDie(20);
+  const total = d20 + med.value;
+  addStats(id, (s) => { s.n++; s.sum += d20; if (d20 === 20) s.n20++; if (d20 === 1) s.n1++; });
+  const g = degreeOf(d20, total, dc);
+  const f = g === 3 ? `4d8${bonus ? "+" + bonus : ""}` : g === 2 ? `2d8${bonus ? "+" + bonus : ""}` : g === 0 ? "1d8" : null;
+  const r = f && rollFormula(f);
+  const max = effSummary(target).hpMax;
+  const before = target.st.hp;
+  let after = before;
+  updateRec(tid, (s) => {
+    if (r && g >= 2) { s.hp = Math.min(max, s.hp + r.total); afterHeal(s); }
+    if (r && g === 0) applyDamage(s, target, r.total);
+    if (kind === "bm") s.bmImm = [...new Set([...(s.bmImm || []), id])];
+    after = s.hp;
+  }, `${name} от ${rec.name}: ${DEGREE_RU[g]}${r ? `, ${g === 0 ? "урон" : "лечение"} ${r.total}` : ""} (ОЗ ${before} → ${after})`,
+  r ? { kind: g === 0 ? "dmg" : "heal", n: r.total } : undefined);
+  const res = g >= 2 ? `лечение 🎲 ${f} = ${r.total} (${r.text})` : g === 0 ? `урон 🎲 1d8 = ${r.total}` : "без эффекта";
+  sendRollFor(rec, `⚕ ${rec.name}: ${name} → ${target.name} — Медицина 🎲${d20} ${fmtMod(med.value)} = ${total} против КС ${dc}: ${DEGREE_RU[g]}; ${res} · ОЗ ${before} → ${after}/${max}${kind === "tw" ? " · иммунитет к Лечению ран на 1 час" : " · иммунитет к вашей Боевой медицине на день"}`,
+    g === 3 ? "SUCCESS" : g === 0 ? "ERROR" : "DEFAULT");
+}
+
 // ---------- щит ----------
 loadShields(() => { try { render(); } catch { /* интерфейс ещё не готов */ } });
+loadBulk(() => { try { render(); } catch { /* интерфейс ещё не готов */ } });
 loadHeal(() => { try { render(); } catch { /* интерфейс ещё не готов */ } });
 
 /** Поднятый щит: обстоятельственный бонус к КБ */
@@ -1399,9 +1573,21 @@ function weaponSituational(T, o) {
   return { mod, notes };
 }
 
+const sitOf = (rec) => ui.sit?.[rec?.id] || {};
+const customOf = (rec, w) => rec?.st?.wb?.[w.baseName] || [];
+const weaponFlags = (rec, w, T) => ({ ranged: isRangedWeapon(w, weaponTraits(rec, w)), unarmed: !!T.unarmed || !!w.unarmed, agile: !!T.agile, finesse: !!T.finesse });
+
+function renderSituation(c, rec) {
+  const sit = sitOf(rec);
+  const chips = situationToggles(c).map(([k, l, t]) =>
+    `<button class="chip ${sit[k] ? "on" : ""}" data-sit="${esc(rec.id)}|${k}" title="${esc(t)}">${esc(l)}</button>`).join("");
+  return `<div class="card sit"><div class="muted small">Ситуация атаки (учитывается в уроне):</div><div class="chips">${chips}</div></div>`;
+}
+
 function renderAttacks(c, rec) {
   if (!c.weapons.length) return `<p class="muted">Оружия в экспорте нет.</p>`;
   const can = canEditConds(rec);
+  const sitNow = sitOf(rec);
   return c.weapons
     .map((w, i) => {
       const key = wkey(rec, i);
@@ -1413,7 +1599,10 @@ function renderAttacks(c, rec) {
       const sit = weaponSituational(T, o);
       const [n, sides] = w.dice.split("d");
       const die = o.twoHand && T["two-hand"] ? T["two-hand"] : "d" + sides;
-      const bonus = w.dmgBonus || 0;
+      const cust = parseCustom(customOf(rec, w));
+      const bonus = (w.dmgBonus || 0) + cust.flat + (T.backstabber && sitNow.offGuard ? (w.pot >= 3 ? 2 : 1) : 0);
+      const prec = precisionFor(c, sitNow, weaponFlags(rec, w, T));
+      const extraShow = [...w.extra, ...cust.dice, ...prec.map((p) => `${p.f} точный (${p.ru})`)];
       const dmgText = `${n}${die}${bonus ? (bonus > 0 ? "+" : "") + bonus : ""}`;
       const type = (T.versatile && o.vt) || w.damageType;
       const chips = list.map((t) => `<span class="trait" title="${esc(TRAITS[t.k]?.desc || "Нет описания")}">${esc(traitLabel(t))}</span>`).join("")
@@ -1427,7 +1616,6 @@ function renderAttacks(c, rec) {
           toggles.push(`<button class="chip ${type === t ? "on" : ""}" data-wvt="${esc(key)}|${esc(t === w.damageType ? "" : t)}" title="Тип урона">${esc(dtypeRu(t))}</button>`);
         }
       }
-      if (T.backstabber) toggles.push(tog("offGuard", `Цель врасплох (+${w.pot >= 3 ? 2 : 1} точн.)`, TRAITS.backstabber.desc));
       if (T.sweep) toggles.push(tog("sweep", "Другая цель (+1)", TRAITS.sweep.desc));
       if (T.backswing) toggles.push(tog("backswing", "После промаха (+1)", TRAITS.backswing.desc));
       if (T.volley) toggles.push(tog("volley", `Ближе ${T.volley} фт (−2)`, TRAITS.volley.desc));
@@ -1445,7 +1633,7 @@ function renderAttacks(c, rec) {
              backstabber, two-hand d10, versatile P, volley 30, twin, thrown 20, reach…</div>`
         : "";
       return `<div class="card weapon">
-        <div class="wname">${refBtn(w.baseName, { kind: "item", label: w.name })}
+        <div class="wname">${refBtn(w.baseName, { kind: "item", label: w.name })}${w.auto ? ` <span class="muted small">(безоружная атака, добавлена модом)</span>` : ""}
           ${w.runes.length ? `<span class="muted"> · ${esc(w.runes.join(", "))}</span>` : ""}</div>
         <div class="traits">${chips}${can ? `<button class="mini" data-wt-edit="${esc(key)}" title="Изменить признаки">✎</button>` : ""}</div>
         ${edit}
@@ -1456,8 +1644,13 @@ function renderAttacks(c, rec) {
               class="${k === last && T.forceful ? "last" : ""}">${fmtMod(w.attack + p + sit.mod)}</button>`).join("")}
           <button class="dmg" data-dmg="${i}" title="${esc(dtypeRu(type))}">${esc(dmgText)} ${esc(({ S: "Р", P: "К", B: "Д" })[String(type).toUpperCase()] || type)}</button>
           <button class="dmg crit" data-dmg="${i}" data-crit="1" title="Критическое попадание">×2</button>
+          ${can ? `<button class="mini" data-wb-edit="${esc(key)}" title="Свой бонус или штраф к урону">±</button>` : ""}
         </div>
-        ${w.extra.length ? `<div class="muted small">+ ${esc(w.extra.join(", "))}</div>` : ""}
+        ${extraShow.length ? `<div class="muted small">+ ${esc(extraShow.join(", "))}</div>` : ""}
+        ${customOf(rec, w).length ? `<div class="chips">${customOf(rec, w).map((x, k) => `<span class="pill">${esc(x)}${can ? `<button class="x" data-wb-del="${esc(w.baseName)}|${k}" title="Убрать">×</button>` : ""}</span>`).join("")}</div>` : ""}
+        ${ui.wbEdit === key ? `<div class="custom"><input id="wb-${i}" placeholder="+1d6 огонь, −2, +2 или −1d4"/>
+            <button data-action="wb-add" data-w="${i}">Добавить</button></div>
+            <div class="muted small">Свой бонус или штраф к урону этого оружия: кубы или число, можно с типом урона. Число без типа прибавляется к основному урону.</div>` : ""}
         ${hints.length ? `<div class="muted small">${esc(hints.join(" · "))}</div>` : ""}
       </div>`;
     })
@@ -1482,13 +1675,17 @@ function rollWeaponDamage(i, crit) {
   const last = ui.lastAtk?.[key] || 0;
   if (T.forceful && last) { const f = n * Math.min(last, 2); bonus += f; notes.push(`мощное +${f}`); }
   if (T.twin && o.twin) { bonus += n; notes.push(`парное +${n}`); }
-  if (T.backstabber && o.offGuard) { const p = w.pot >= 3 ? 2 : 1; bonus += p; notes.push(`удар в спину +${p}`); }
+  const sit = sitOf(rec);
+  if (T.backstabber && sit.offGuard) { const p = w.pot >= 3 ? 2 : 1; bonus += p; notes.push(`удар в спину +${p}`); }
+  const cust = parseCustom(customOf(rec, w));
+  if (cust.flat) { bonus += cust.flat; notes.push(`свой ${cust.flat > 0 ? "+" : ""}${cust.flat}`); }
+  const prec = precisionFor(c, sit, weaponFlags(rec, w, T));
   if (o.twoHand && T["two-hand"]) notes.push(`двумя руками ${die}`);
   const formula = `${n}${die}${bonus ? (bonus > 0 ? "+" : "") + bonus : ""}`;
   const post = [];
   if (crit && T.deadly && T.deadly !== true) post.push({ f: `${Math.max(1, w.strTier)}${T.deadly}`, label: "смертоносное" });
   if (crit && T.fatal && T.fatal !== true) post.push({ f: `1${T.fatal}`, label: "фатальное" });
-  rollDamage(w.name, formula, w.extra, crit, { post, type: (T.versatile && o.vt) || w.damageType, notes });
+  rollDamage(w.name, formula, [...w.extra, ...cust.dice, ...prec.map((p) => `${p.f} точный (${p.ru})`)], crit, { post, type: (T.versatile && o.vt) || w.damageType, notes });
 }
 
 function renderSpells(c, e) {
@@ -1629,6 +1826,26 @@ function invDelete(id, name) {
   updateRec(id, (s) => { if (s.inv) delete s.inv[name]; }, `Снаряжение: убрано ${name}`);
 }
 
+function renderBulk(c, rec) {
+  const b = bulkSummary(charOf(rec), gearList(charOf(rec), rec));
+  if (!b) return "";
+  const rid = esc(rec.id);
+  const pct = Math.min(100, (b.bulk / Math.max(1, b.max)) * 100);
+  const state = b.state === "over" ? `<b class="bad">больше максимума — нести нельзя</b>`
+    : b.state === "enc" ? `<b class="bad">Перегружен</b> <span class="muted small">(Неуклюжесть 1, скорость −10 фт)</span>` : `<span class="ok">в норме</span>`;
+  const open = ui.bulkOpen === rec.id;
+  return `<div class="card bulk"><div class="title-row"><div class="wname">Нагрузка: ${b.bulk}${b.light ? ` + ${b.light} L` : ""} / ${b.limit}
+      <span class="muted small">(максимум ${b.max})</span></div>
+      <button class="mini" data-action="bulk-open" data-rec="${rid}">${open ? "Скрыть" : "Подробно"}</button></div>
+    <div class="hpbar small bulkbar ${b.state}"><div class="fill" style="width:${pct}%"></div><span>${state}</span></div>
+    <label class="muted small"><input type="checkbox" data-action="bulk-auto" data-rec="${rid}" ${rec.st.bulkOff ? "" : "checked"} ${canEditConds(rec) ? "" : "disabled"}/>
+      автоматически ставить «Перегружен»</label>
+    ${open ? `<div class="bulk-rows">${b.rows.map((r) => `<div class="feat"><span class="lvl">${r.qty}×</span>${esc(r.name)} <span class="muted small">${esc(r.kind)}</span><span class="sp"></span>${esc(fmtBulk(r.t))}</div>`).join("")}
+      ${b.unknown.length ? `<div class="muted small">Вес не найден (не учтён): ${esc(b.unknown.join(", "))}</div>` : ""}
+      <div class="muted small">Предел: 5 + Сила, максимум: 10 + Сила. 10 лёгких (L) предметов = 1 Вес. Рюкзак и сумки не учитываются.</div></div>` : ""}
+  </div>`;
+}
+
 const ARMOR_PROF = { unarmored: "без доспеха", light: "лёгкий доспех", medium: "средний доспех", heavy: "тяжёлый доспех", shield: "щит" };
 const RES_RU = { resilient: "стойкости", "greater resilient": "стойкости (большая)", "major resilient": "стойкости (высшая)" };
 
@@ -1698,6 +1915,7 @@ function renderGear(c, rec) {
         <input id="invQty" type="number" min="1" value="1" class="qty"/><button data-action="inv-add" data-rec="${rid}">Добавить</button></div>`
     : "";
   return `<div class="card"><div class="pills">${money}</div></div>
+    ${renderBulk(c, rec)}
     ${renderArmorBlock(c, rec)}
     <div class="card"><div class="wname">Расходники</div>
       ${cons.map((it) => row(it, true)).join("") || `<span class="muted small">Зелий, свитков, боеприпасов и т. п. нет</span>`}
@@ -1734,17 +1952,55 @@ function startCombat() {
 
 function joinCombat(id, v = null) {
   if (!combat || !roster[id]) return;
-  updateRec(id, (s) => { s.init = { enc: combat.id, v }; });
+  updateRec(id, (s) => {
+    s.init = { enc: combat.id, v };
+    // «Защищаться» в исследовании: бой начинается с поднятым щитом
+    if (s.explore === "defend" && shieldStats(charOf(roster[id]), s.shield)) s.shield = { ...s.shield, raised: true };
+  });
 }
 
 const INIT_SKILLS = () => [["perception", "Восприятие"], ...SKILLS.map(([k, , ru]) => [k, ru])];
+
+// ---------- режим исследования ----------
+const EXPLORE = {
+  avoid: { ru: "Избегать внимания", init: "stealth", note: "инициатива — Скрытность" },
+  search: { ru: "Поиск", note: "ищет скрытое на ходу" },
+  scout: { ru: "Разведка", note: "+1 обстоятельств. к инициативе всей группе" },
+  defend: { ru: "Защищаться", note: "в начале боя щит уже поднят" },
+  detect: { ru: "Обнаружить магию", note: "повторяет «Обнаружение магии»" },
+  investigate: { ru: "Расследовать", note: "Вспомнить знание на ходу" },
+  follow: { ru: "Следовать за экспертом", note: "бонус от эксперта к навыку" },
+  hustle: { ru: "Спешить", note: "двойная скорость, недолго" },
+  repeat: { ru: "Повторять заклинание", note: "поддерживает чары" },
+};
+const exploreOf = (rec) => EXPLORE[rec?.st?.explore] ? rec.st.explore : null;
+
+/** Навык и модификатор инициативы с учётом занятия исследования и Разведки группы */
+function initInfo(rec) {
+  const c = sheetOf(rec);
+  const ex = exploreOf(rec);
+  const key = ui.initSkill?.[rec.id] || (ex && EXPLORE[ex].init) || "perception";
+  const sk = key === "perception" ? { label: "Восприятие", value: c.perception.value } : c.skills.find((x) => x.key === key) || { label: "Восприятие", value: c.perception.value };
+  const party = Object.values(roster).filter((r) => (combat ? r.st?.init?.enc === combat.id || r.id === rec.id : true));
+  const scout = party.some((r) => exploreOf(r) === "scout") ? 1 : 0;
+  return { label: sk.label + (scout ? ", разведка +1" : ""), value: sk.value + scout };
+}
+
+function renderExplore(rec) {
+  const ex = exploreOf(rec);
+  const rid = esc(rec.id);
+  const dis = canEditConds(rec) ? "" : "disabled";
+  const chips = Object.entries(EXPLORE).map(([k, v]) =>
+    `<button class="chip ${ex === k ? "on" : ""}" data-explore="${rid}|${k}" ${dis} title="${esc(v.note)}">${esc(v.ru)}</button>`).join("");
+  return `<div class="card explore"><div class="wname">🧭 Исследование${ex ? ` <span class="muted small">· ${esc(EXPLORE[ex].note)}</span>` : ""}</div>
+    <div class="chips">${chips}</div></div>`;
+}
 
 function rollInit(id) {
   const rec = roster[id];
   const c = sheetOf(rec);
   if (!c || !combat) return notify("Нет листа персонажа", "ERROR");
-  const key = ui.initSkill?.[id] || "perception";
-  const sk = key === "perception" ? { label: "Восприятие", value: c.perception.value } : c.skills.find((x) => x.key === key);
+  const sk = initInfo(rec);
   const mod = sk.value;
   const d = rollDie(20);
   const total = d + mod;
@@ -1860,7 +2116,7 @@ function combatRow(x, on) {
     const eye = isGM() ? `<button class="mini" data-npc-hide="${esc(x.npc.id)}" title="${x.hidden ? "Скрыт от игроков" : "Виден игрокам"}">${x.hidden ? "🙈" : "👁"}</button>` : "";
     return `<div class="cb-row npc ${on ? "on" : ""}">${ini}<div class="cb-main"><b>${esc(x.name)}</b></div>${eye}${del}</div>`;
   }
-  const opts = INIT_SKILLS().map(([k, l]) => `<option value="${k}" ${(ui.initSkill?.[x.rec.id] || "perception") === k ? "selected" : ""}>${esc(l)}</option>`).join("");
+  const opts = INIT_SKILLS().map(([k, l]) => `<option value="${k}" ${(ui.initSkill?.[x.rec.id] || (exploreOf(x.rec) && EXPLORE[exploreOf(x.rec)].init) || "perception") === k ? "selected" : ""}>${esc(l)}</option>`).join("");
   const roll = can ? `<select class="ini-skill" data-init-skill="${esc(x.rec.id)}" title="Чем бросать инициативу">${opts}</select>
     <button class="mini" data-init-roll="${esc(x.rec.id)}" title="Бросить инициативу">🎲</button>` : "";
   const ct = condText(x.rec);
@@ -2524,12 +2780,30 @@ app.addEventListener("click", (ev) => {
   if (d.npcHide) return setCombat({ ...combat, npcs: combat.npcs.map((n) => (n.id === d.npcHide ? { ...n, hidden: !n.hidden } : n)) });
   if (d.partyView) { ui.partyView = d.partyView; return render(); }
   if (d.heal) return drinkHeal(d.rec, d.heal);
+  if (d.explore) {
+    const [rid, k] = d.explore.split("|");
+    const cur = roster[rid]?.st?.explore;
+    return updateRec(rid, (s) => { if (cur === k) delete s.explore; else s.explore = k; }, `Исследование: ${cur === k ? "без занятия" : EXPLORE[k].ru}`);
+  }
+  if (d.medDc) { const [rid, v] = d.medDc.split("|"); ui.medDc = { ...ui.medDc, [rid]: Number(v) }; return render(); }
+  if (d.sit) {
+    const [rid, k] = d.sit.split("|");
+    const cur = ui.sit?.[rid] || {};
+    ui.sit = { ...ui.sit, [rid]: { ...cur, [k]: !cur[k] } };
+    return render();
+  }
+  if (d.wbEdit) { ui.wbEdit = ui.wbEdit === d.wbEdit ? null : d.wbEdit; return render(); }
+  if (d.wbDel) {
+    const [name, k] = d.wbDel.split("|");
+    return updateState((s) => { const l = [...(s.wb?.[name] || [])]; l.splice(Number(k), 1); s.wb = { ...s.wb, [name]: l }; if (!l.length) delete s.wb[name]; },
+      `Свой бонус к урону ${name}: убран`);
+  }
   if (d.invD) return invChange(d.rec, d.inv, Number(d.invD), !!d.use);
   if (d.invDel) return invDelete(d.rec, d.invDel);
   if (d.dmg !== undefined) return rollWeaponDamage(Number(d.dmg), !!d.crit);
   if (d.kroll) {
     const notes = d.knote ? [d.knote] : [];
-    return rollDamage(d.kname, d.kroll, [], !!d.crit, { type: d.ktypeRu || dmgRu(d.ktype), notes });
+    return rollDamage(d.kname, d.kroll, [], !!d.crit, { type: d.ktypeRu || (d.ktype ? dmgRu(d.ktype) : ""), notes });
   }
   if (d.junc) {
     const [el, kind] = d.junc.split("|");
@@ -2628,7 +2902,7 @@ app.addEventListener("click", (ev) => {
         s.conds ||= {};
         delete s.conds.fatigued;
         for (const k of ["doomed", "drained"]) { if (s.conds[k] > 1) s.conds[k] -= 1; else delete s.conds[k]; }
-        s.hp = effSummary(r).hpMax; s.temp = 0; s.slotsUsed = {}; s.focusUsed = 0;
+        s.hp = effSummary(r).hpMax; s.temp = 0; s.slotsUsed = {}; s.focusUsed = 0; delete s.bmImm;
       }, "Длительный отдых: ОЗ, ячейки и фокус восстановлены; Утомление снято, Обречён и Истощение −1");
       return notify("Длительный отдых: ОЗ, ячейки и фокус восстановлены", "SUCCESS");
     case "refocus":
@@ -2692,6 +2966,42 @@ app.addEventListener("click", (ev) => {
       ui.shEdit = null;
       return updateRec(d.rec, (s) => { s.shield = { ...s.shield }; if (cfg) s.shield.cfg = cfg; else delete s.shield.cfg; },
         cfg ? `Щит: КБ +${cfg.ac}, твёрдость ${cfg.h}, ОЗ ${cfg.hp}, ПП ${cfg.bt}` : "Щит: характеристики по справочнику");
+    }
+    case "comp-edit": ui.compEdit = ui.compEdit === d.comp ? null : d.comp; return render();
+    case "comp-dmg": case "comp-heal": return compHp(d.rec, d.comp, d.i, d.action === "comp-dmg" ? 1 : -1);
+    case "comp-save": {
+      const cfg = {};
+      for (const [k] of COMP_FIELDS) { const v = document.getElementById(`cf-${d.i}-${k}`)?.value; if (v !== "" && v !== undefined) cfg[k] = Number(v); }
+      for (const k of ["attacks", "skills"]) { const v = document.getElementById(`cf-${d.i}-${k}`)?.value.trim(); if (v) cfg[k] = v; }
+      ui.compEdit = null;
+      return updateRec(d.rec, (s) => { s.comp = { ...s.comp, [d.comp]: { ...(s.comp?.[d.comp] || {}), cfg } }; }, `Спутник ${d.comp.split(":").slice(1).join(":")}: характеристики обновлены`);
+    }
+    case "comp-add": {
+      const name = document.getElementById("compName")?.value.trim();
+      const kind = document.getElementById("compKind")?.value || "animal";
+      if (!name) return;
+      return updateRec(d.rec, (s) => { s.comp = { ...s.comp, added: [...(s.comp?.added || []), { name, kind }] }; }, `Спутник добавлен: ${name}`);
+    }
+    case "comp-del": return updateRec(d.rec, (s) => {
+      s.comp = { ...s.comp, added: (s.comp?.added || []).filter((a) => `${a.kind}:${a.name}` !== d.comp) };
+      delete s.comp[d.comp];
+    }, `Спутник убран: ${d.comp.split(":").slice(1).join(":")}`);
+    case "init-sheet": {
+      const rec = activeRec();
+      if (combat && inCombat(rec)) return rollInit(rec.id);
+      const sk = initInfo(rec);
+      return rollCheck(`Инициатива (${sk.label})`, sk.value);
+    }
+    case "bulk-open": ui.bulkOpen = ui.bulkOpen === d.rec ? null : d.rec; return render();
+    case "bulk-auto": return updateRec(d.rec, (s) => { if (t.checked) delete s.bulkOff; else s.bulkOff = true; }, t.checked ? "Нагрузка: «Перегружен» ставится автоматически" : "Нагрузка: без автоматического «Перегружен»");
+    case "med-tw": case "med-bm": return medicine(d.rec, d.action.slice(4));
+    case "wb-add": {
+      const w = activeChar()?.weapons[Number(d.w)];
+      const v = document.getElementById("wb-" + d.w)?.value.trim();
+      if (!w || !v) return;
+      if (!parseCustom([v]).dice.length && !parseCustom([v]).flat) return notify("Например: +1d6 огонь, −2, +2 или −1d4", "ERROR");
+      ui.wbEdit = null;
+      return updateState((s) => { s.wb = { ...s.wb, [w.baseName]: [...(s.wb?.[w.baseName] || []), v] }; }, `Свой бонус к урону ${w.name}: ${v}`);
     }
     case "rage-start": return startRage(d.rec);
     case "rage-end": return endRage(d.rec);
@@ -2793,6 +3103,7 @@ app.addEventListener("change", async (ev) => {
     return;
   }
   if (t.dataset.init) return setInit(t.dataset.init, t.value);
+  if (t.dataset.medTarget) { ui.medTarget = { ...ui.medTarget, [t.dataset.medTarget]: t.value }; return render(); }
   if (t.dataset.initSkill) { ui.initSkill = { ...ui.initSkill, [t.dataset.initSkill]: t.value }; return; }
   if (t.dataset.faFeat) {
     const lvl = t.dataset.faFeat;

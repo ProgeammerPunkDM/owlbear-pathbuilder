@@ -143,6 +143,27 @@ export function computeCharacter(b) {
     };
   });
 
+  // Безоружная атака (кулак): Pathbuilder её часто не экспортирует
+  if (!weapons.some((w) => /\b(fist|кулак)\b/i.test(`${w.name} ${w.baseName}`))) {
+    const wraps = (b.equipment || []).map((e) => String(Array.isArray(e) ? e[0] : e?.name || ""))
+      .find((n) => /handwraps of mighty blows/i.test(n)) || "";
+    const pot = num(/\+(\d)/.exec(wraps)?.[1]);
+    const strTier = /major striking/i.test(wraps) ? 3 : /greater striking/i.test(wraps) ? 2 : /striking/i.test(wraps) ? 1 : 0;
+    const rank = num(P.unarmed);
+    const ability = abil.dex > abil.str ? "dex" : "str"; // кулак — точное оружие
+    const specials = (b.specials || []).join("|");
+    const spec = /greater weapon specialization/i.test(specials) ? ({ 4: 4, 6: 6, 8: 8 }[rank] || 0)
+      : /weapon specialization/i.test(specials) ? ({ 4: 2, 6: 3, 8: 4 }[rank] || 0) : 0;
+    const dmgBonus = abil.str + spec;
+    const dice = `${1 + strTier}d4`;
+    weapons.push({
+      name: "Fist", baseName: "Fist", attack: abil[ability] + profBonus(rank) + pot + bonus("Unarmed Attacks", "Attacks"),
+      damage: dice + (dmgBonus ? (dmgBonus > 0 ? "+" : "") + dmgBonus : ""), damageType: "B", extra: [],
+      runes: [pot ? `+${pot}` : "", ["", "striking", "greaterStriking", "majorStriking"][strTier]].filter(Boolean),
+      ability, dmgBonus, dice, pot, strTier, qty: 1, unarmed: true, auto: true,
+    });
+  }
+
   const casters = (b.spellCasters || []).map((c) => {
     const ab = c.ability || "cha";
     const prof = profBonus(c.proficiency);
@@ -235,6 +256,8 @@ export function computeCharacter(b) {
     focusPoints: num(b.focusPoints),
     feats,
     specials: b.specials || [],
+    pets: Array.isArray(b.pets) ? b.pets : [],
+    familiars: Array.isArray(b.familiars) ? b.familiars : [],
     shields: (Array.isArray(b.shields) ? b.shields : []).map((x) => (typeof x === "string" ? x : x?.display || x?.name)).filter(Boolean),
     equipment,
     money: b.money || {},

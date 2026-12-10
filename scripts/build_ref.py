@@ -89,6 +89,7 @@ for f in sorted(glob.glob(os.path.join(os.path.dirname(__file__), "ru", "*.json"
 PC = ("Pathfinder Player Core", "Pathfinder Player Core 2")
 todo = []
 entries = collections.defaultdict(list)
+BULK = {}  # вес предметов: название → вес (0.1 = L)
 HEAL = {}  # лечащие расходники: название → формула
 SHIELDS = {}  # щиты: [название, бонус КБ, твёрдость, ОЗ, порог поломки]
 count = 0
@@ -142,6 +143,7 @@ for pack, kind in PACKS.items():
             if pr: e["pr"] = " ".join(f"{v} {k}" for k, v in pr.items() if v)
             bk = (s.get("bulk") or {}).get("value")
             if bk is not None: e["bk"] = "L" if bk == 0.1 else bk
+            if bk: BULK[norm(d["name"])] = bk
             us = (s.get("usage") or {}).get("value")
             if us: e["us"] = us
         key = kind + "/" + norm(d["name"])
@@ -173,6 +175,7 @@ for key, list_ in entries.items():
     txt = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     total += len(txt)
     open(os.path.join(OUT, key + ".json"), "w").write(txt)
+json.dump(BULK, open(os.path.join(OUT, "bulk.json"), "w"), separators=(",", ":"))
 json.dump(HEAL, open(os.path.join(OUT, "heal.json"), "w"), ensure_ascii=False, separators=(",", ":"))
 json.dump(SHIELDS, open(os.path.join(OUT, "shields.json"), "w"), ensure_ascii=False, separators=(",", ":"))
 json.dump({"v": 1, "count": count}, open(os.path.join(OUT, "index.json"), "w"))
