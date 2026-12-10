@@ -1,4 +1,4 @@
-import OBR, { buildImage, buildPath } from "@owlbear-rodeo/sdk";
+import OBR, { buildImage, buildPath, buildShape } from "@owlbear-rodeo/sdk";
 import { zoneCells, inZone } from "./zone.js";
 import "./style.css";
 import {
@@ -988,6 +988,31 @@ async function removePlanted(id, silent) {
   if (!silent) await drawCarried(id);
 }
 
+/**
+ * Положить подсветку зоны на карту. Сначала — клетки сетки; если не вышло (ошибка или Owlbear не принял фигуру),
+ * рисуем круг радиуса зоны, чтобы на карте было хоть что-то, и сообщаем причину.
+ */
+async function addZoneItem(center, radiusFt, extraCells, style, common) {
+  const finish = (b) => b.layer("DRAWING").locked(true).disableHit(true).attachedTo(common.attach).name(common.name).metadata(common.meta).build();
+  let zone = null, why = "";
+  try {
+    zone = await zoneCells(center, radiusFt, extraCells);
+    if (!zone.commands.length) throw new Error("пустая зона");
+    const path = finish(buildPath().commands(zone.commands).position(center).fillRule("nonzero")
+      .fillColor(style.color).fillOpacity(style.fill).strokeColor(style.color).strokeOpacity(0.95).strokeWidth(style.width).strokeDash(style.dash || []));
+    await OBR.scene.items.addItems([path]);
+    const [got] = await OBR.scene.items.getItems([path.id]);
+    if (got) return zone;
+    why = "Owlbear не принял фигуру";
+  } catch (e) { why = e.message; }
+  const { dpi, ft } = await gridInfo();
+  const r = (radiusFt / ft + (extraCells || 0)) * dpi;
+  await OBR.scene.items.addItems([finish(buildShape().shapeType("CIRCLE").width(r * 2).height(r * 2).position(center)
+    .fillColor(style.color).fillOpacity(style.fill).strokeColor(style.color).strokeOpacity(0.95).strokeWidth(style.width).strokeDash([24, 12]))]);
+  notify(`Клетки зоны не построены (${why}) — показан круг`, "WARNING");
+  return zone || { cells: [], step: dpi, circle: { center, r } };
+}
+
 /** Аура знамени в руках командира: эманация 30 фт от его токена, клетки по сетке, ходит вместе с токеном */
 async function drawCarried(id) {
   if (!inOBR || !(await OBR.scene.isReady())) return;
@@ -1001,25 +1026,17 @@ async function drawCarried(id) {
   const dpi = await OBR.scene.grid.getDpi();
   const b = await OBR.scene.items.getItemBounds([tok.id]);
   const extra = Math.max(0, (Math.max(b.width, b.height) / dpi - 1) / 2); // Большие и крупнее — от края
-  const zone = await zoneCells(tok.position, 30, extra);
-  const path = buildPath().commands(zone.commands).position(tok.position)
-    .fillColor("#f2c230").fillOpacity(0.16).strokeColor("#f2c230").strokeOpacity(0.8).strokeWidth(2).strokeDash([16, 8])
-    .layer("DRAWING").locked(true).disableHit(true).attachedTo(tok.id).name(`Аура знамени 30 фт: ${rec.name}`)
-    .metadata({ [BANNER_KEY]: { charId: id, carried: true } }).build();
-  await OBR.scene.items.addItems([path]);
+  await addZoneItem(tok.position, 30, extra, { color: "#f2c230", fill: 0.25, width: 3, dash: [16, 8] },
+    { attach: tok.id, name: `Аура знамени 30 фт: ${rec.name}`, meta: { [BANNER_KEY]: { charId: id, carried: true } } });
+  notify("Аура знамени 30 фт показана вокруг токена", "INFO");
 }
 
 /** Подсветка клеток взрыва 40 фт вокруг знамени (по клеткам сетки сцены, любой формы) */
 async function drawZone(id, banner) {
   const old = await OBR.scene.items.getItems((i) => i.metadata?.[BANNER_KEY]?.charId === id && i.metadata[BANNER_KEY].aura);
   if (old.length) await OBR.scene.items.deleteItems(old.map((i) => i.id));
-  const zone = await zoneCells(banner.position, 40);
-  const path = buildPath().commands(zone.commands).position(banner.position)
-    .fillColor("#f2c230").fillOpacity(0.3).strokeColor("#f2c230").strokeOpacity(0.95).strokeWidth(3)
-    .layer("DRAWING").locked(true).disableHit(true).attachedTo(banner.id).name(`Взрыв знамени 40 фт: ${roster[id].name}`)
-    .metadata({ [BANNER_KEY]: { charId: id, aura: true } }).build();
-  await OBR.scene.items.addItems([path]);
-  return zone;
+  return addZoneItem(banner.position, 40, 0, { color: "#f2c230", fill: 0.35, width: 4 },
+    { attach: banner.id, name: `Взрыв знамени 40 фт: ${roster[id].name}`, meta: { [BANNER_KEY]: { charId: id, aura: true } } });
 }
 
 /** Временные ОЗ союзникам, чьи токены внутри взрыва знамени */

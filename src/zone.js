@@ -51,21 +51,57 @@ export async function zoneCells(origin, radiusFt, extraCells = 0) {
   const n = Math.ceil(R / Math.min(len(a), len(b)) * 2) + 2;
   const shape = cellShape(type, a, b);
   const cells = [];
-  const commands = [];
   for (let i = -n; i <= n; i++) {
     for (let j = -n; j <= n; j++) {
       const c = { x: c0.x + i * a.x + j * b.x, y: c0.y + i * a.y + j * b.y };
-      if (len(sub(c, origin)) > R + 0.5) continue;
-      cells.push(c);
-      shape.forEach((v, k) => commands.push([k ? 1 : 0, c.x + v.x - origin.x, c.y + v.y - origin.y]));
-      commands.push([5]);
+      if (len(sub(c, origin)) <= R + 0.5) cells.push(c);
     }
   }
+  const commands = outline(cells, shape, origin);
   return { cells, commands, pxPerFt, R, step };
+}
+
+/**
+ * Общий контур объединения клеток: общие стороны соседних клеток взаимно сокращаются,
+ * остаётся только граница зоны — путь короткий, Owlbear его спокойно принимает.
+ */
+function outline(cells, shape, origin) {
+  // ориентация многоугольника клетки — одинаковая у всех, общие рёбра идут навстречу друг другу
+  const verts = [];
+  const vid = (p) => {
+    for (let k = 0; k < verts.length; k++) if (Math.abs(verts[k].x - p.x) < 1 && Math.abs(verts[k].y - p.y) < 1) return k;
+    verts.push(p); return verts.length - 1;
+  };
+  const edges = new Map();
+  for (const c of cells) {
+    const ids = shape.map((v) => vid({ x: c.x + v.x, y: c.y + v.y }));
+    ids.forEach((u, k) => {
+      const w = ids[(k + 1) % ids.length];
+      const back = `${w}>${u}`;
+      if (edges.has(back)) edges.delete(back); else edges.set(`${u}>${w}`, [u, w]);
+    });
+  }
+  const next = new Map();
+  for (const [u, w] of edges.values()) next.set(u, w);
+  const commands = [];
+  const r = (x) => Math.round(x * 10) / 10;
+  while (next.size) {
+    const start = next.keys().next().value;
+    let u = start, guard = 0;
+    commands.push([0, r(verts[u].x - origin.x), r(verts[u].y - origin.y)]);
+    do {
+      const w = next.get(u); next.delete(u); u = w;
+      if (u === start) break;
+      commands.push([1, r(verts[u].x - origin.x), r(verts[u].y - origin.y)]);
+    } while (next.has(u) && ++guard < 100000);
+    commands.push([5]);
+  }
+  return commands;
 }
 
 /** Попадает ли точка (токен) в одну из клеток зоны */
 export function inZone(zone, p) {
+  if (zone.circle) return len(sub(zone.circle.center, p)) <= zone.circle.r + zone.step / 2;
   const s = zone.step * 0.6; // чуть больше половины клетки
   return zone.cells.some((c) => len(sub(c, p)) <= s);
 }
