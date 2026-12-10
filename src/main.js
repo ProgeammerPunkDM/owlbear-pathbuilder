@@ -64,13 +64,33 @@ function activeRec() {
 function charOf(rec) {
   const b = rec && getBuild(rec.id);
   if (!b) return null;
-  const key = b.v + JSON.stringify(rec.fa || {});
+  const gone = rec.st?.gone || {};
+  const key = b.v + JSON.stringify(rec.fa || {}) + JSON.stringify(gone);
   const hit = computed.get(rec.id);
   if (hit && hit.key === key) return hit.c;
-  const c = computeCharacter(withExtras(b.build, rec.fa));
+  const c = withoutGone(computeCharacter(withExtras(b.build, rec.fa)), gone);
   computed.set(rec.id, { key, c });
   return c;
 }
+/** Убранные игроком вещи (st.gone: { gear, armor, weapon } — списки названий) не попадают в лист */
+function withoutGone(c, gone) {
+  const g = (k) => new Set(gone[k] || []);
+  const gear = g("gear"), armor = g("armor"), weapon = g("weapon");
+  if (!gear.size && !armor.size && !weapon.size) return c;
+  const keep = (k, set) => (c[k] || []).filter((x) => !set.has(x.name));
+  return { ...c, equipment: keep("equipment", gear), armor: keep("armor", armor), weapons: (c.weapons || []).filter((w) => w.auto || !weapon.has(w.name)) };
+}
+/** Убрать / вернуть вещь из билда */
+function goneToggle(id, kind, name, back) {
+  updateRec(id, (s) => {
+    const l = new Set(s.gone?.[kind] || []);
+    if (back) l.delete(name); else l.add(name);
+    s.gone = { ...s.gone, [kind]: [...l] };
+    if (!l.size) delete s.gone[kind];
+  }, `${back ? "Возвращено" : "Убрано"}: ${name}`);
+}
+const GONE_RU = { gear: "снаряжение", armor: "доспех/щит", weapon: "оружие" };
+
 /** Лист с учётом состояний (все числа уже со штрафами) */
 const sheetOf = (rec) => shieldAdjust(rageAdjust(kinAdjust(applyConditions(charOf(rec), condsOf(rec)), rec), rec), rec);
 /** Состояния персонажа + «Перегружен» от нагрузки (не сохраняется, считается на лету) */
@@ -2118,8 +2138,9 @@ function renderArmorBlock(c, rec) {
     for (const r of a.runes) bits.push(`руна: ${r}`);
     if (/reinforcing|rune/i.test(a.name) && a.name !== a.baseName) bits.push(`руна в названии: ${a.name}`);
     return `<div class="feat armor-row">
-      <div>${refBtn(a.baseName, { kind: "item", label: (shield ? "🛡 " : "") + a.name })}
+      <div class="title-row"><div>${refBtn(a.baseName, { kind: "item", label: (shield ? "🛡 " : "") + a.name })}
         <span class="muted small">· ${esc(ARMOR_PROF[a.prof] || a.prof || (shield ? "щит" : "доспех"))}${a.worn ? " · надет" : ""}</span></div>
+        ${canEditConds(rec) ? `<button class="mini" data-gone="armor|${esc(a.name)}" data-rec="${esc(rec.id)}" title="Убрать (можно вернуть внизу вкладки)">×</button>` : ""}</div>
       <div class="small">${bits.length ? esc(bits.join(" · ")) : `<span class="muted">рун в экспорте нет</span>`}</div>
       <details class="raw"><summary class="muted small">данные экспорта</summary><code>${esc(a.raw)}</code></details>
     </div>`;
@@ -2140,6 +2161,28 @@ function renderArmorBlock(c, rec) {
   </div>`;
 }
 
+/** Оружие в инвентаре (кулак — не вещь, его не показываем) */
+function renderWeaponsGear(c, rec) {
+  const ws = (charOf(rec).weapons || []).filter((w) => !w.auto);
+  if (!ws.length) return "";
+  const can = canEditConds(rec), rid = esc(rec.id);
+  return `<div class="card"><div class="wname">Оружие</div>${ws.map((w) => `<div class="feat inv"><span class="lvl">${w.qty || 1}×</span>
+    ${refBtn(w.baseName || w.name, { kind: "item", label: w.name })}<span class="sp"></span>
+    ${can ? `<button class="mini" data-gone="weapon|${esc(w.name)}" data-rec="${rid}" title="Убрать оружие (пропадёт из атак; можно вернуть внизу вкладки)">×</button>` : ""}</div>`).join("")}</div>`;
+}
+
+/** Убранные вещи — с возможностью вернуть */
+function renderGone(rec) {
+  const g = rec.st.gone || {};
+  const rows = Object.entries(g).flatMap(([k, l]) => l.map((n) => [k, n]));
+  if (!rows.length) return "";
+  const can = canEditConds(rec), rid = esc(rec.id);
+  return `<div class="card"><div class="wname">Убрано <span class="muted small">${rows.length}</span></div>
+    ${rows.map(([k, n]) => `<div class="feat inv dim">${esc(n)} <span class="muted small">${GONE_RU[k]}</span><span class="sp"></span>
+      ${can ? `<button class="mini" data-gone="${k}|${esc(n)}" data-gone-back="1" data-rec="${rid}">Вернуть</button>` : ""}</div>`).join("")}
+    <div class="muted small">Убранное не учитывается в атаках, нагрузке и щите. КБ надетого доспеха берётся из Pathbuilder и сам не меняется — если сняли доспех, обновите билд или учтите это вручную.</div></div>`;
+}
+
 function renderGear(c, rec) {
   const m = c.money;
   const money = ["pp", "gp", "sp", "cp"]
@@ -2156,7 +2199,8 @@ function renderGear(c, rec) {
          <button class="mini" data-inv="${n}" data-inv-d="1" data-rec="${rid}" title="+1">+</button>`
       : `<button class="mini" data-inv="${n}" data-inv-d="-1" data-rec="${rid}" title="−1">−</button>
          <button class="mini" data-inv="${n}" data-inv-d="1" data-rec="${rid}" title="+1">+</button>`;
-    const del = can && it.extra ? `<button class="mini" data-inv-del="${n}" data-rec="${rid}" title="Убрать">×</button>` : "";
+    const del = !can ? "" : it.extra ? `<button class="mini" data-inv-del="${n}" data-rec="${rid}" title="Удалить">×</button>`
+      : `<button class="mini" data-gone="gear|${n}" data-rec="${rid}" title="Убрать из инвентаря (можно вернуть внизу вкладки)">×</button>`;
     const changed = it.base !== null && it.qty !== it.base ? ` <span class="muted small">(в билде ${it.base})</span>` : "";
     return `<div class="feat inv ${it.qty ? "" : "dim"}"><span class="lvl">${it.qty}×</span>
       ${refBtn(it.name, { kind: "item" })}${it.invested ? ` <span class="pill small">вложено</span>` : ""}${it.extra ? ` <span class="pill small">добавлено</span>` : ""}${changed}
@@ -2174,7 +2218,9 @@ function renderGear(c, rec) {
     <div class="card"><div class="wname">Расходники</div>
       ${cons.map((it) => row(it, true)).join("") || `<span class="muted small">Зелий, свитков, боеприпасов и т. п. нет</span>`}
       ${add}</div>
+    ${renderWeaponsGear(c, rec)}
     <div class="card"><div class="wname">Снаряжение</div>${rest.map((it) => row(it, false)).join("") || `<span class="muted">Пусто</span>`}</div>
+    ${renderGone(rec)}
     <p class="muted small">Количество из Pathbuilder меняется только здесь; если в Pathbuilder оно изменится, при обновлении билда возьмётся новое.</p>`;
 }
 
@@ -3079,6 +3125,7 @@ app.addEventListener("click", (ev) => {
   }
   if (d.invD) return invChange(d.rec, d.inv, Number(d.invD), !!d.use);
   if (d.invDel) return invDelete(d.rec, d.invDel);
+  if (d.gone) { const i = d.gone.indexOf("|"); return goneToggle(d.rec, d.gone.slice(0, i), d.gone.slice(i + 1), !!d.goneBack); }
   if (d.dmg !== undefined) return rollWeaponDamage(Number(d.dmg), !!d.crit);
   if (d.kroll) {
     const notes = d.knote ? [d.knote] : [];
