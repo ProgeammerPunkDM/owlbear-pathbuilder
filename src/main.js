@@ -886,7 +886,9 @@ function renderTactics(c, rec) {
 
   const bannerCard = `<div class="card tac-banner"><div class="title-row"><div>${refBtn("Commander's Banner", { kind: "feature", label: "🚩 Знамя командира" })}
       <span class="muted small">${banner ? "аура 30 фт: вы и союзники +1 статуса к Воле и КС против страха" : "убрано — аура не действует"}</span></div>
-      <button class="mini ${banner ? "on" : ""}" data-action="tac-banner" data-rec="${rid}" ${dis}>${banner ? "Поднято" : "Убрано"}</button></div>
+      <div class="rage-btns"><button class="mini ${tac.auraShown ? "on" : ""}" data-action="tac-aura" data-rec="${rid}" ${dis}
+        title="Подсветить на карте клетки ауры 30 фт вокруг токена командира">🗺 ${tac.auraShown ? "Аура на карте" : "Показать ауру"}</button>
+      <button class="mini ${banner ? "on" : ""}" data-action="tac-banner" data-rec="${rid}" ${dis}>${banner ? "Поднято" : "Убрано"}</button></div></div>
     ${hasFeat(c, /^plant banner$/i) ? `<div class="wrow">
       ${tac.planted
         ? `<button data-action="banner-temp" data-rec="${rid}" ${dis} title="Выдать временные ОЗ союзникам, чьи токены сейчас во взрыве (в начале их хода)">🛡 Врем. ОЗ ${plantTemp(c)} в зоне</button>
@@ -970,6 +972,7 @@ async function plantBanner(id) {
   await OBR.scene.items.addItems([banner]);
   await drawZone(id, banner);
   updateRec(id, (s) => { s.tac = { ...s.tac, planted: { id: banner.id } }; }, "Знамя установлено");
+  await drawCarried(id); // пока знамя установлено, аура у командира не действует
   sendRollFor(rec, `🚩 ${rec.name} устанавливает знамя: взрыв 40 фт. Союзники в нём получают ${plantTemp(c)} временных ОЗ на 1 раунд (обновляются в начале их хода в зоне). Тактики — только голосом.`, "WARNING");
   await bannerTemp(id, true);
 }
@@ -977,11 +980,33 @@ async function plantBanner(id) {
 async function removePlanted(id, silent) {
   const p = roster[id]?.st?.tac?.planted;
   if (inOBR && (await OBR.scene.isReady())) {
-    const ours = await OBR.scene.items.getItems((i) => i.metadata?.[BANNER_KEY]?.charId === id);
+    const ours = await OBR.scene.items.getItems((i) => i.metadata?.[BANNER_KEY]?.charId === id && !i.metadata[BANNER_KEY].carried);
     if (ours.length) await OBR.scene.items.deleteItems(ours.map((i) => i.id)).catch(() => {});
   }
   if (p) updateRec(id, (s) => { const t = { ...s.tac }; delete t.planted; s.tac = t; }, "Знамя забрано");
   if (!silent) sendRollFor(roster[id], `🚩 ${roster[id].name} забирает знамя`);
+  if (!silent) await drawCarried(id);
+}
+
+/** Аура знамени в руках командира: эманация 30 фт от его токена, клетки по сетке, ходит вместе с токеном */
+async function drawCarried(id) {
+  if (!inOBR || !(await OBR.scene.isReady())) return;
+  const rec = roster[id];
+  const old = await OBR.scene.items.getItems((i) => i.metadata?.[BANNER_KEY]?.charId === id && i.metadata[BANNER_KEY].carried);
+  if (old.length) await OBR.scene.items.deleteItems(old.map((i) => i.id));
+  const t = rec?.st?.tac || {};
+  if (!t.auraShown || t.banner === false || t.planted) return;
+  const tok = await tokenOf(id);
+  if (!tok) return notify("Чтобы показать ауру, привяжите токен к персонажу (меню токена)", "WARNING");
+  const dpi = await OBR.scene.grid.getDpi();
+  const b = await OBR.scene.items.getItemBounds([tok.id]);
+  const extra = Math.max(0, (Math.max(b.width, b.height) / dpi - 1) / 2); // Большие и крупнее — от края
+  const zone = await zoneCells(tok.position, 30, extra);
+  const path = buildPath().commands(zone.commands).position(tok.position)
+    .fillColor("#f2c230").fillOpacity(0.16).strokeColor("#f2c230").strokeOpacity(0.8).strokeWidth(2).strokeDash([16, 8])
+    .layer("DRAWING").locked(true).disableHit(true).attachedTo(tok.id).name(`Аура знамени 30 фт: ${rec.name}`)
+    .metadata({ [BANNER_KEY]: { charId: id, carried: true } }).build();
+  await OBR.scene.items.addItems([path]);
 }
 
 /** Подсветка клеток взрыва 40 фт вокруг знамени (по клеткам сетки сцены, любой формы) */
@@ -3238,7 +3263,12 @@ app.addEventListener("click", (ev) => {
     case "banner-plant": return plantBanner(d.rec).catch((e) => notify("Не удалось поставить знамя: " + e.message, "ERROR"));
     case "banner-take": return removePlanted(d.rec).catch((e) => notify(e.message, "ERROR"));
     case "banner-temp": return bannerTemp(d.rec).catch((e) => notify(e.message, "ERROR"));
-    case "tac-banner": return updateRec(d.rec, (s) => { s.tac = { ...s.tac, banner: s.tac?.banner === false }; }, "Знамя командира");
+    case "tac-banner":
+      updateRec(d.rec, (s) => { s.tac = { ...s.tac, banner: s.tac?.banner === false }; }, "Знамя командира");
+      return drawCarried(d.rec).catch((e) => notify(e.message, "ERROR"));
+    case "tac-aura":
+      updateRec(d.rec, (s) => { s.tac = { ...s.tac, auraShown: !s.tac?.auraShown }; }, "Аура знамени на карте");
+      return drawCarried(d.rec).catch((e) => notify("Не удалось показать ауру: " + e.message, "ERROR"));
     case "tac-folio-open": ui.folioOpen = ui.folioOpen === d.rec ? null : d.rec; return render();
     case "rage-fold": localStorage.setItem("pf2-rage-min", rageMin() ? "0" : "1"); return render();
     case "rage-start": return startRage(d.rec);

@@ -41,13 +41,13 @@ function cellShape(type, a, b) {
  * Клетки, центры которых не дальше radiusFt от точки origin.
  * Возвращает { cells: [центры], commands: контур для buildPath относительно origin, pxPerFt }.
  */
-export async function zoneCells(origin, radiusFt) {
+export async function zoneCells(origin, radiusFt, extraCells = 0) {
   const scale = await OBR.scene.grid.getScale();
   const type = await OBR.scene.grid.getType();
   const ft = scale.parsed?.multiplier || 5;
   const { c0, a, b, step } = await lattice(origin);
   const pxPerFt = step / ft;
-  const R = radiusFt * pxPerFt;
+  const R = radiusFt * pxPerFt + extraCells * step; // extraCells — для больших существ (эманация от края)
   const n = Math.ceil(R / Math.min(len(a), len(b)) * 2) + 2;
   const shape = cellShape(type, a, b);
   const cells = [];
