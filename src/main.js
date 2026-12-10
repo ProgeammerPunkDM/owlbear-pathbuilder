@@ -909,7 +909,7 @@ function renderTactics(c, rec) {
     const need = typeof t.a === "number" ? t.a : 0;
     const left = myTurn ? st.act.max - st.act.used : null;
     return `<div class="feat tac-row ${spent ? "dim" : ""}">
-      <span class="act-g">${actionsGlyph(t.a)}</span> ${refBtn(n, { kind: "action" })}
+      <span class="act-g">${actionsGlyph(t.a)}</span> ${refBtn(n, { kind: "action", label: t.ru ? `${t.ru} · ${n}` : n, title: "Описание на английском и русском" })}
       ${t.traits.map((x) => `<span class="trait small">${esc(TAC_TRAIT_RU[x] || TRAIT_RU?.[x] || x)}</span>`).join("")}
       ${t.freq ? `<span class="pill small">${esc(FREQ_RU(t.freq))}${spent ? " · использовано" : ""}</span>` : ""}
       <span class="sp"></span>
@@ -927,7 +927,8 @@ function renderTactics(c, rec) {
     return `<div class="muted small">${esc(TIER_RU[tier])}</div><div class="chips">${list.map((t) => {
       const inF = folio.list.includes(t.name), isP = prep.includes(t.name);
       return `<span class="tac-pick">
-        <button class="chip ${inF ? "on" : ""}" data-tac-folio="${rid}|${esc(t.name)}" ${dis} title="${inF ? "В фолианте" : "Добавить в фолиант"}${folio.fromBuild.has(t.name) ? " (из билда)" : ""}">${esc(t.name)}${folio.fromBuild.has(t.name) ? " •" : ""}</button>
+        <button class="chip ${inF ? "on" : ""}" data-tac-folio="${rid}|${esc(t.name)}" ${dis} title="${esc(t.ru ? t.ru + " — " : "")}${inF ? "В фолианте" : "Добавить в фолиант"}${folio.fromBuild.has(t.name) ? " (из билда)" : ""}">${esc(t.ru || t.name)}${folio.fromBuild.has(t.name) ? " •" : ""}</button>
+        ${refBtn(t.name, { kind: "action", label: "ℹ", title: "Описание: " + t.name })}
         ${inF ? `<button class="mini ${isP ? "on" : ""}" data-tac-prep="${rid}|${esc(t.name)}" ${dis || (!isP && prep.length >= pmax ? "disabled" : "")} title="Подготовить на сегодня">${isP ? "✓" : "+"}</button>` : ""}</span>`;
     }).join("")}</div>`;
   }).join("");
@@ -1074,7 +1075,7 @@ function useTactic(id, name) {
   });
   const names = [rec.name + " (сам)", ...squad.map((x) => roster[x].name)];
   const brandish = t.traits.includes("brandish");
-  sendRollFor(rec, `🚩 ${rec.name}: тактика «${name}»${need ? ` (${need} д.)` : ""} — сигнал отряду: ${names.join(", ")}.${brandish ? " Взмах знаменем: нужно держать знамя." : ""} Каждый откликается не больше чем на одну тактику за раунд; одному можно дать доп. реакцию (Тренированные реакции). КС класса ${c.classDC}`, "WARNING");
+  sendRollFor(rec, `🚩 ${rec.name}: тактика «${t.ru ? `${t.ru} (${name})` : name}»${need ? ` (${need} д.)` : ""} — сигнал отряду: ${names.join(", ")}.${brandish ? " Взмах знаменем: нужно держать знамя." : ""} Каждый откликается не больше чем на одну тактику за раунд; одному можно дать доп. реакцию (Тренированные реакции). КС класса ${c.classDC}`, "WARNING");
 }
 
 // ---------- спутники ----------
