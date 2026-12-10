@@ -175,15 +175,35 @@ function addStats(charId, fn) {
   const s = cur && cur.s === session.n ? { ...cur } : { s: session.n, n: 0, sum: 0, n20: 0, n1: 0, ds: 0, de: 0 };
   fn(s);
   stats[charId] = s;
+  if (batch) { batch[STATS_PREFIX + charId] = s; return; }
   setMeta({ [STATS_PREFIX + charId]: s }).catch(() => {});
+}
+/** Несколько изменений комнаты — одной записью (чтобы второе не потерялось) */
+function oneWrite(fn) {
+  if (batch) return fn();
+  batch = {};
+  let update;
+  try { fn(); } finally { update = batch; batch = null; }
+  if (Object.keys(update).length) setMeta(update).catch((e) => notify("Не удалось сохранить в комнату: " + e.message, "ERROR"));
+}
+/** Сумма кубов броска и её среднее ожидаемое (для «удачи на кубах») */
+function diceLuck(r) {
+  let sum = 0, exp = 0;
+  for (const p of r?.parts || []) {
+    if (!p.dice) continue;
+    const sides = Number(p.dice.split("d")[1]);
+    sum += p.rolls.reduce((a, b) => a + b, 0);
+    exp += (p.rolls.length * (sides + 1)) / 2;
+  }
+  return { sum, exp };
 }
 function luckHtml(charId) {
   const s = stats[charId];
   if (!s || s.s !== session.n || (!s.n && !s.de)) return `<div class="luck muted small">🎲 в этой сессии бросков ещё не было</div>`;
   const avg = s.n ? (s.sum / s.n).toFixed(1) : "—";
   const dmg = s.de ? Math.round((s.ds / s.de) * 100) + "%" : "—";
-  return `<div class="luck small" title="Средний результат d20 (без модификаторов); урон — сумма кубов урона относительно среднего ожидаемого">
-    🎲 d20 ср. <b>${avg}</b> (${s.n}) · нат.20 ×${s.n20} · нат.1 ×${s.n1} · кубы урона ${dmg}</div>`;
+  return `<div class="luck small" title="Средний результат d20 (без модификаторов); кубы — сумма кубов урона и лечения относительно среднего ожидаемого">
+    🎲 d20 ср. <b>${avg}</b> (${s.n}) · нат.20 ×${s.n20} · нат.1 ×${s.n1} · кубы урона/лечения ${dmg}</div>`;
 }
 
 // ---------- утилиты ----------
@@ -981,13 +1001,15 @@ function medicine(id, kind) {
   if (kind === "bm" && (target.st.bmImm || []).includes(id)) return notify(`${target.name} уже получал вашу Боевую медицину сегодня`, "WARNING");
   const d20 = rollDie(20);
   const total = d20 + med.value;
-  addStats(id, (s) => { s.n++; s.sum += d20; if (d20 === 20) s.n20++; if (d20 === 1) s.n1++; });
   const g = degreeOf(d20, total, dc);
   const f = g === 3 ? `4d8${bonus ? "+" + bonus : ""}` : g === 2 ? `2d8${bonus ? "+" + bonus : ""}` : g === 0 ? "1d8" : null;
   const r = f && rollFormula(f);
+  const luck = diceLuck(r);
   const max = effSummary(target).hpMax;
   const before = target.st.hp;
   let after = before;
+  oneWrite(() => {
+  addStats(id, (s) => { s.n++; s.sum += d20; if (d20 === 20) s.n20++; if (d20 === 1) s.n1++; s.ds += luck.sum; s.de += luck.exp; });
   updateRec(tid, (s) => {
     if (r && g >= 2) { s.hp = Math.min(max, s.hp + r.total); afterHeal(s); }
     if (r && g === 0) applyDamage(s, target, r.total);
@@ -995,6 +1017,9 @@ function medicine(id, kind) {
     after = s.hp;
   }, `${name} от ${rec.name}: ${DEGREE_RU[g]}${r ? `, ${g === 0 ? "урон" : "лечение"} ${r.total}` : ""} (ОЗ ${before} → ${after})`,
   r ? { kind: g === 0 ? "dmg" : "heal", n: r.total } : undefined);
+  });
+  logEvent("roll", `${rec.name}: ${name} (Медицина) — 🎲${d20} ${fmtMod(med.value)} = ${total} против КС ${dc}: ${DEGREE_RU[g]}`,
+    { label: name, d20, mod: med.value, total, diceSum: luck.sum, diceExp: luck.exp }, rec);
   const res = g >= 2 ? `лечение 🎲 ${f} = ${r.total} (${r.text})` : g === 0 ? `урон 🎲 1d8 = ${r.total}` : "без эффекта";
   sendRollFor(rec, `⚕ ${rec.name}: ${name} → ${target.name} — Медицина 🎲${d20} ${fmtMod(med.value)} = ${total} против КС ${dc}: ${DEGREE_RU[g]}; ${res} · ОЗ ${before} → ${after}/${max}${kind === "tw" ? " · иммунитет к Лечению ран на 1 час" : " · иммунитет к вашей Боевой медицине на день"}`,
     g === 3 ? "SUCCESS" : g === 0 ? "ERROR" : "DEFAULT");
@@ -1799,6 +1824,9 @@ function drinkHeal(id, name) {
   if (!r) return notify(`Не понял формулу: ${f}`, "ERROR");
   const before = rec.st.hp;
   let after = before;
+  const luck = diceLuck(r);
+  oneWrite(() => {
+  if (luck.exp) addStats(id, (s) => { s.ds += luck.sum; s.de += luck.exp; });
   updateRec(id, (s) => {
     s.inv ||= {};
     const next = item.qty - 1;
@@ -1808,6 +1836,8 @@ function drinkHeal(id, name) {
     afterHeal(s);
     after = s.hp;
   }, `${name}: лечение ${r.total} (${r.text}), ОЗ ${before} → ${after}, осталось ${item.qty - 1}`, { kind: "heal", n: r.total, item: name, d: -1, use: true });
+  });
+  logEvent("roll", `${rec.name}: ${name} — лечение ${r.total} (${r.text})`, { label: name, total: r.total, diceSum: luck.sum, diceExp: luck.exp }, rec);
   sendRollFor(rec, `🧪 ${rec.name} пьёт «${name}»: лечение 🎲 ${f} = ${r.total} (${r.text}) · ОЗ ${before} → ${after}/${c.hpMax} · осталось ${item.qty - 1}`, "SUCCESS");
 }
 
@@ -2227,7 +2257,7 @@ async function buildReport() {
     const st = stats[rec.id];
     if (st && st.s === session.n && st.n) {
       out.push(`  Броски d20: ${st.n}, среднее ${(st.sum / st.n).toFixed(1)}, нат.20 ×${st.n20}, нат.1 ×${st.n1}` +
-        (st.de ? `; кубы урона ${Math.round((st.ds / st.de) * 100)}% от среднего` : ""));
+        (st.de ? `; кубы урона и лечения ${Math.round((st.ds / st.de) * 100)}% от среднего` : ""));
     }
     const ev = (events || []).filter((e) => e.charId === rec.id);
     if (ev.length) {
@@ -2557,7 +2587,7 @@ function sessionSummary(items) {
       <td>${s.n20}</td><td>${s.n1}</td><td>${s.de ? Math.round((s.ds / s.de) * 100) + "%" : "—"}</td></tr>`)
     .join("");
   return `<div class="card"><div class="wname">Удача по сессиям</div>
-    <table class="tbl"><tr><th>Сессия</th><th>ср. d20</th><th>бросков</th><th>20</th><th>1</th><th>кубы урона</th></tr>${rows}</table></div>`;
+    <table class="tbl"><tr><th>Сессия</th><th>ср. d20</th><th>бросков</th><th>20</th><th>1</th><th>кубы урона/лечения</th></tr>${rows}</table></div>`;
 }
 
 function renderHistory(rec) {
