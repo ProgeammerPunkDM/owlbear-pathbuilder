@@ -182,8 +182,9 @@ for key, list_ in entries.items():
     txt = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     total += len(txt)
     open(os.path.join(OUT, key + ".json"), "w").write(txt)
-for _n, _v in TACTICS.items():  # русское название — пятым элементом
-    _v.append((RU.get("action/" + norm(_n)) or {}).get("n", ""))
+for _n, _v in TACTICS.items():  # + русское название, описание EN, описание RU (для показа прямо во вкладке)
+    _e = next((x for x in entries[shard(_n)] if x["k"] == "action" and norm(x["n"]) == norm(_n)), {})
+    _v += [(RU.get("action/" + norm(_n)) or {}).get("n", ""), _e.get("d", ""), _e.get("ru", "")]
 json.dump(TACTICS, open(os.path.join(OUT, "tactics.json"), "w"), ensure_ascii=False, separators=(",", ":"))
 json.dump(BULK, open(os.path.join(OUT, "bulk.json"), "w"), separators=(",", ":"))
 json.dump(HEAL, open(os.path.join(OUT, "heal.json"), "w"), ensure_ascii=False, separators=(",", ":"))

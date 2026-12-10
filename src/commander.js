@@ -12,7 +12,7 @@ export function loadTactics(onReady) {
   fetch(`${BASE}ref/tactics.json`).then((r) => (r.ok ? r.json() : {})).catch(() => ({}))
     .then((t) => { table = t; onReady?.(); });
 }
-export const allTactics = () => Object.entries(table || {}).map(([name, [a, tier, freq, traits, ru]]) => ({ name, a, tier, freq, traits, ru: ru || "" }));
+export const allTactics = () => Object.entries(table || {}).map(([name, [a, tier, freq, traits, ru, en, ruD]]) => ({ name, a, tier, freq, traits, ru: ru || "", en: en || "", ruD: ruD || "" }));
 export const tacticInfo = (name) => allTactics().find((t) => t.name === name) || null;
 
 export const TIER_RU = { mobility: "манёвр", offensive: "атака", expert: "эксперт", master: "мастер", legendary: "легенда" };

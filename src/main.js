@@ -902,6 +902,8 @@ function renderTactics(c, rec) {
     <div class="chips">${others.map((r) => `<button class="chip ${squad.includes(r.id) ? "on" : ""}" data-tac-squad="${rid}|${esc(r.id)}" ${dis || (!squad.includes(r.id) && squad.length >= smax ? "disabled" : "")}>${esc(r.name)}</button>`).join("") || `<span class="muted small">В комнате нет других персонажей</span>`}</div>
     <div class="muted small">Один персонаж может откликнуться только на одну тактику за раунд.</div></div>`;
 
+  const lang = localStorage.getItem("pf2-tac-lang") || "ru"; // ru | en | off
+  const descOn = lang !== "off";
   const row = (n) => {
     const t = tacticInfo(n) || { name: n, a: null, tier: "", freq: "", traits: [] };
     const daily = /day/.test(t.freq);
@@ -914,10 +916,12 @@ function renderTactics(c, rec) {
       ${t.freq ? `<span class="pill small">${esc(FREQ_RU(t.freq))}${spent ? " · использовано" : ""}</span>` : ""}
       <span class="sp"></span>
       <button class="mini" data-tac-use="${rid}|${esc(n)}" ${dis || (spent ? "disabled" : "")}
-        title="${myTurn && left < need ? `Не хватает действий (${left} из ${need})` : "Подать сигнал отряду"}">Сигнал</button></div>`;
+        title="${myTurn && left < need ? `Не хватает действий (${left} из ${need})` : "Подать сигнал отряду"}">Сигнал</button>
+      ${descOn ? `<div class="tac-desc ref-text">${renderRich(lang === "en" ? t.en : (t.ruD || t.en), { level: c.level, name: n, dc: c.classDC, ru: lang !== "en" && !!t.ruD })}</div>` : ""}</div>`;
   };
   const prepCard = `<div class="card"><div class="wname">Подготовленные тактики <span class="muted small">${prep.length} / ${pmax}</span>
-      ${usedRound ? `<span class="pill small">в этом раунде: ${esc(st.tacRound.name)}</span>` : ""}</div>
+      ${usedRound ? `<span class="pill small">в этом раунде: ${esc(st.tacRound.name)}</span>` : ""}
+      <span class="tac-lang">${[["ru", "RU"], ["en", "EN"], ["off", "скрыть"]].map(([k, l]) => `<button class="mini ${lang === k ? "on" : ""}" data-action="tac-lang" data-lang="${k}" title="Описание тактик">${l}</button>`).join("")}</span></div>
     ${prep.map(row).join("") || `<span class="muted small">Отметьте тактики в фолианте ниже (меняются за 10 минут тренировки).</span>`}</div>`;
 
   const open = ui.folioOpen === rec.id;
@@ -3284,6 +3288,7 @@ app.addEventListener("click", (ev) => {
     case "tac-banner":
       updateRec(d.rec, (s) => { s.tac = { ...s.tac, banner: s.tac?.banner === false }; }, "Знамя командира");
       return drawCarried(d.rec).catch((e) => notify(e.message, "ERROR"));
+    case "tac-lang": localStorage.setItem("pf2-tac-lang", d.lang); return render();
     case "tac-aura":
       updateRec(d.rec, (s) => { s.tac = { ...s.tac, auraShown: !s.tac?.auraShown }; }, "Аура знамени на карте");
       return drawCarried(d.rec).catch((e) => notify("Не удалось показать ауру: " + e.message, "ERROR"));
