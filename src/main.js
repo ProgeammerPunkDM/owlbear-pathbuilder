@@ -22,7 +22,7 @@ import {
   SETTINGS_KEY, SESSION_KEY, STATS_PREFIX, newId, COMBAT_KEY,
 } from "./shared.js";
 import { combatants, startTurnActions, condText } from "./combat.js";
-import { loadShields, COMMON as COMMON_SHIELDS, SHIELD_RU, RU_GRADE, shieldStats, shieldAcBonus, blockSplit, hasShieldBlock, detectShields, shieldKnown } from "./shields.js";
+import { loadShields, COMMON as COMMON_SHIELDS, SHIELD_RU, RU_GRADE, shieldStats, shieldAcBonus, blockSplit, hasShieldBlock, detectShields, shieldKnown, speedPenalties } from "./shields.js";
 import { loadHeal, healFormula } from "./heal.js";
 import { loadBulk, bulkSummary, fmtBulk } from "./bulk.js";
 import { companionsOf, KIND_RU as COMP_KIND_RU, familiarStats, parseAttacks, parseSkills } from "./companions.js";
@@ -92,7 +92,14 @@ function goneToggle(id, kind, name, back) {
 const GONE_RU = { gear: "снаряжение", armor: "доспех/щит", weapon: "оружие" };
 
 /** Лист с учётом состояний (все числа уже со штрафами) */
-const sheetOf = (rec) => shieldAdjust(rageAdjust(kinAdjust(applyConditions(charOf(rec), condsOf(rec)), rec), rec), rec);
+const sheetOf = (rec) => shieldAdjust(rageAdjust(kinAdjust(gearSpeed(applyConditions(charOf(rec), condsOf(rec)), rec), rec), rec), rec);
+/** Скорость с учётом штрафов доспеха и щита */
+function gearSpeed(c, rec) {
+  if (!c) return c;
+  const p = speedPenalties(c, rec?.st?.shield);
+  if (!p.total) return c;
+  return { ...c, speed: Math.max(5, c.speed + p.total), notes: { ...c.notes, Скорость: [c.notes?.Скорость, ...p.parts].filter(Boolean).join(", ") } };
+}
 /** Состояния персонажа + «Перегружен» от нагрузки (не сохраняется, считается на лету) */
 function condsOf(rec) {
   const conds = rec?.st?.conds;
@@ -815,7 +822,7 @@ function renderMain(c, e) {
     <div class="row3">
       <div class="big ${e.shield?.raised ? "raised" : ""}" title="${esc(c.notes?.КБ || "")}"><div class="v">${c.ac}${c.shield && !e.shield?.raised ? `<small>+${c.shield}</small>` : ""}</div><div class="l">КБ${e.shield?.raised ? " 🛡" : ""}</div></div>
       ${stat("Восприятие", c.perception.value, null, PROF_NAMES[c.perception.rank])}
-      <div class="big"><div class="v">${c.speed}</div><div class="l">Скорость, фт</div></div>
+      <div class="big" title="${esc(c.notes?.Скорость || "")}"><div class="v">${c.speed}</div><div class="l">Скорость, фт${c.notes?.Скорость ? " ⓘ" : ""}</div>${c.notes?.Скорость ? `<div class="muted small">${esc(c.notes.Скорость)}</div>` : ""}</div>
     </div>
     <div class="row3">${saves}</div>
     ${renderShield(c, activeRec())}
@@ -1309,7 +1316,7 @@ function renderShield(c, rec) {
     : "";
   return `<div class="card shield ${st.raised && !sh.broken ? "on" : ""}">
     <div class="title-row"><div>${refBtn(sh.name, { kind: "item", label: "🛡 " + sh.name })}
-      <span class="muted small">+${sh.ac} КБ · твёрдость ${sh.h}${sh.rune ? ` · ${esc(sh.rune)}` : ""}${sh.edited ? " · ✎ вручную" : ""}</span> ${state}</div>
+      <span class="muted small">+${sh.ac} КБ · твёрдость ${sh.h}${sh.speed ? ` · скорость ${sh.speed} фт` : ""}${sh.rune ? ` · ${esc(sh.rune)}` : ""}${sh.edited ? " · ✎ вручную" : ""}</span> ${state}</div>
       ${can ? `<button class="mini" data-action="sh-edit" data-rec="${rid}" title="Изменить характеристики щита">✎</button>` : ""}</div>
     ${edit}
     ${ui.shEdit === rec.id ? `<div class="chips"><span class="muted small">Руна укрепления:</span>
@@ -1320,6 +1327,8 @@ function renderShield(c, rec) {
     <div class="wrow">
       <button class="${st.raised ? "on" : ""}" data-action="sh-raise" data-rec="${rid}" ${dis || (sh.broken && !st.raised ? "disabled" : "")}
         title="◆ Поднять щит: +${sh.ac} обстоятельств. к КБ до начала вашего следующего хода">${st.raised ? `Щит поднят (+${bonus})` : "◆ Поднять щит"}</button>
+      ${sh.speed ? `<button class="chip ${st.inHand !== false ? "on" : ""}" data-action="sh-hand" data-rec="${rid}" ${dis}
+        title="Пока щит в руках, скорость ${sh.speed} фт. Убрали за спину / бросили — отожмите">${st.inHand !== false ? "в руках" : "убран"}</button>` : ""}
       ${sh.cover && st.raised ? `<button class="chip ${st.cover ? "on" : ""}" data-action="sh-cover" data-rec="${rid}" ${dis} title="Укрыться за поднятым башенным щитом: КБ +4">Укрыться (+4)</button>` : ""}
       ${hasShieldBlock(c) ? `<button data-action="sh-block" data-rec="${rid}" ${dis || (!st.raised || sh.broken ? "disabled" : "")}
         title="⟲ Блок щитом: впишите урон в поле «±» вверху. Щит поглощает до ${sh.h}, остаток получаете вы и щит.">⟲ Блок щитом</button>` : ""}
@@ -3282,6 +3291,7 @@ app.addEventListener("click", (ev) => {
       }
       return;
     }
+    case "sh-hand": return updateRec(d.rec, (s) => { s.shield = { ...s.shield, inHand: s.shield?.inHand === false }; if (s.shield.inHand === false) s.shield.raised = false; }, "Щит в руках / убран");
     case "sh-cover": return updateRec(d.rec, (s) => { s.shield = { ...s.shield, cover: !s.shield?.cover }; }, "Укрылся за башенным щитом");
     case "sh-block": return shieldBlock(d.rec);
     case "sh-dmg": case "sh-fix": case "sh-full": return shieldHp(d.rec, d.action.slice(3));

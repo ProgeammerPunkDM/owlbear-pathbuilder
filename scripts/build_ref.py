@@ -92,6 +92,7 @@ entries = collections.defaultdict(list)
 TACTICS = {}  # тактики командира: название → [действия, уровень доступа, частота, признаки]
 BULK = {}  # вес предметов: название → вес (0.1 = L)
 HEAL = {}  # лечащие расходники: название → формула
+ARMOR_SPEED = {}  # доспехи со штрафом скорости: норм. название → [штраф, требование Силы]
 SHIELDS = {}  # щиты: [название, бонус КБ, твёрдость, ОЗ, порог поломки]
 count = 0
 for pack, kind in PACKS.items():
@@ -144,7 +145,9 @@ for pack, kind in PACKS.items():
             HEAL[norm(d["name"])] = [d["name"], dmg["formula"]]
         if kind == "item" and d.get("type") == "shield" and s.get("hp", {}).get("max"):
             hp = s["hp"]["max"]
-            SHIELDS[norm(d["name"])] = [d["name"], s.get("acBonus", 0), s.get("hardness", 0), hp, hp // 2]
+            SHIELDS[norm(d["name"])] = [d["name"], s.get("acBonus", 0), s.get("hardness", 0), hp, hp // 2, s.get("speedPenalty") or 0]
+        if kind == "item" and d.get("type") == "armor" and s.get("speedPenalty"):
+            ARMOR_SPEED[norm(d["name"])] = [s["speedPenalty"], s.get("strength") or 0]
         if kind == "item":
             pr = (s.get("price") or {}).get("value") or {}
             if pr: e["pr"] = " ".join(f"{v} {k}" for k, v in pr.items() if v)
@@ -188,7 +191,7 @@ for _n, _v in TACTICS.items():  # + русское название, описа�
 json.dump(TACTICS, open(os.path.join(OUT, "tactics.json"), "w"), ensure_ascii=False, separators=(",", ":"))
 json.dump(BULK, open(os.path.join(OUT, "bulk.json"), "w"), separators=(",", ":"))
 json.dump(HEAL, open(os.path.join(OUT, "heal.json"), "w"), ensure_ascii=False, separators=(",", ":"))
-json.dump(SHIELDS, open(os.path.join(OUT, "shields.json"), "w"), ensure_ascii=False, separators=(",", ":"))
+json.dump({**SHIELDS, "__armor": ARMOR_SPEED}, open(os.path.join(OUT, "shields.json"), "w"), ensure_ascii=False, separators=(",", ":"))
 json.dump({"v": 1, "count": count}, open(os.path.join(OUT, "index.json"), "w"))
 json.dump(todo, open(os.path.join(os.path.dirname(__file__), "ru_todo.json"), "w"), ensure_ascii=False, indent=0)
 print(f"перевод: {len(RU)} готово, {len(todo)} осталось")
