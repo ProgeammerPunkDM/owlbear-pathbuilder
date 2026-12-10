@@ -1,4 +1,4 @@
-import OBR from "@owlbear-rodeo/sdk";
+import OBR, { buildImage, buildShape } from "@owlbear-rodeo/sdk";
 import "./style.css";
 import {
   ABILITIES, SKILLS, PROF_RANKS, PROF_NAMES, parseBuild, computeCharacter, extractPathbuilderId, withExtras, faLevels,
@@ -886,6 +886,12 @@ function renderTactics(c, rec) {
   const bannerCard = `<div class="card tac-banner"><div class="title-row"><div>${refBtn("Commander's Banner", { kind: "feature", label: "🚩 Знамя командира" })}
       <span class="muted small">${banner ? "аура 30 фт: вы и союзники +1 статуса к Воле и КС против страха" : "убрано — аура не действует"}</span></div>
       <button class="mini ${banner ? "on" : ""}" data-action="tac-banner" data-rec="${rid}" ${dis}>${banner ? "Поднято" : "Убрано"}</button></div>
+    ${hasFeat(c, /^plant banner$/i) ? `<div class="wrow">
+      ${tac.planted
+        ? `<button data-action="banner-temp" data-rec="${rid}" ${dis} title="Выдать временные ОЗ союзникам, чьи токены сейчас во взрыве (в начале их хода)">🛡 Врем. ОЗ ${plantTemp(c)} в зоне</button>
+           <button class="mini" data-action="banner-take" data-rec="${rid}" ${dis}>Забрать знамя</button>`
+        : `<button data-action="banner-plant" data-rec="${rid}" ${dis} title="◆ Установить знамя в угол своей клетки: взрыв 40 фт на карте, союзникам ${plantTemp(c)} врем. ОЗ">📍 Установить знамя</button> ${refBtn("Plant Banner", { kind: "feat", label: "ℹ", title: "Описание черты" })}`}
+      </div>${tac.planted ? `<div class="muted small">Знамя на карте — его можно перетащить, круг поедет следом. Пока оно установлено, тактики подаются только голосом.</div>` : ""}` : ""}
     <div class="muted small">КС класса ${c.classDC} · ${refBtn("Drilled Reactions", { kind: "feature", label: "Тренированные реакции" })}: раз в раунд одному отрядному — доп. реакция на эту тактику</div></div>`;
 
   const others = Object.values(roster).filter((r) => r.id !== rec.id && r.sum);
@@ -927,6 +933,76 @@ function renderTactics(c, rec) {
     ${open ? `${byTier}<div class="muted small">• — найдено в билде. Фолиант: 5 тактик на 1 ур., +2 на 7, 15 и 19 ур. Подготовить: 3 / 4 / 5 / 6.</div>`
       : `<div class="chips">${folio.list.map((n) => `<span class="pill small">${esc(n)}</span>`).join("") || `<span class="muted small">Пусто — нажмите «Изменить».</span>`}</div>`}</div>`;
   return bannerCard + prepCard + squadCard + folioCard;
+}
+
+// ---------- знамя на карте: «Установить знамя» (Plant Banner) ----------
+const BANNER_KEY = NS + "/banner";
+const plantTemp = (c) => 4 * (1 + Math.floor(c.level / 4)); // 4 + 4 на 4-м, 8-м… уровнях
+
+async function gridInfo() {
+  const dpi = await OBR.scene.grid.getDpi();
+  const scale = await OBR.scene.grid.getScale();
+  return { dpi, ft: scale.parsed?.multiplier || 5 };
+}
+/** Токен персонажа на сцене (привязанный к листу) */
+async function tokenOf(id) {
+  const items = await OBR.scene.items.getItems((i) => i.metadata?.[LINK_KEY]?.charId === id);
+  return items[0] || null;
+}
+
+async function plantBanner(id) {
+  const rec = roster[id];
+  const c = sheetOf(rec);
+  if (!inOBR || !(await OBR.scene.isReady())) return notify("Знамя ставится на карту только в Owlbear, когда открыта сцена", "WARNING");
+  if (rec.st.tac?.planted) await removePlanted(id, true);
+  const sel = await OBR.player.getSelection();
+  const selItem = sel?.length ? (await OBR.scene.items.getItems(sel))[0] : null;
+  const tok = (selItem && selItem.metadata?.[LINK_KEY]?.charId === id ? selItem : null) || (await tokenOf(id)) || selItem;
+  if (!tok) return notify("Привяжите токен к персонажу или выделите место на карте", "WARNING");
+  const { dpi, ft } = await gridInfo();
+  // В угол клетки командира
+  const corner = await OBR.scene.grid.snapPosition({ x: tok.position.x + dpi / 2, y: tok.position.y + dpi / 2 }, 1, true, false);
+  const r = (40 / ft) * dpi; // аура 30 фт → взрыв 40 фт
+  const banner = buildImage({ url: new URL("banner.svg", location.href).href, width: 256, height: 256, mime: "image/svg+xml" },
+    { dpi: 256, offset: { x: 64, y: 250 } })
+    .position(corner).layer("PROP").name(`Знамя: ${rec.name}`)
+    .metadata({ [BANNER_KEY]: { charId: id } }).build();
+  const aura = buildShape().shapeType("CIRCLE").width(r * 2).height(r * 2).position(corner)
+    .fillColor("#c9a227").fillOpacity(0.12).strokeColor("#c9a227").strokeOpacity(0.9).strokeWidth(4).strokeDash([24, 12])
+    .layer("DRAWING").locked(true).disableHit(true).attachedTo(banner.id).name(`Взрыв знамени 40 фт: ${rec.name}`)
+    .metadata({ [BANNER_KEY]: { charId: id, aura: true } }).build();
+  await OBR.scene.items.addItems([banner, aura]);
+  updateRec(id, (s) => { s.tac = { ...s.tac, planted: { id: banner.id, aura: aura.id } }; }, "Знамя установлено");
+  sendRollFor(rec, `🚩 ${rec.name} устанавливает знамя: взрыв 40 фт. Союзники в нём получают ${plantTemp(c)} временных ОЗ на 1 раунд (обновляются в начале их хода в зоне). Тактики — только голосом.`, "WARNING");
+  await bannerTemp(id, true);
+}
+
+async function removePlanted(id, silent) {
+  const p = roster[id]?.st?.tac?.planted;
+  if (inOBR && (await OBR.scene.isReady())) {
+    const ours = await OBR.scene.items.getItems((i) => i.metadata?.[BANNER_KEY]?.charId === id);
+    if (ours.length) await OBR.scene.items.deleteItems(ours.map((i) => i.id)).catch(() => {});
+  }
+  if (p) updateRec(id, (s) => { const t = { ...s.tac }; delete t.planted; s.tac = t; }, "Знамя забрано");
+  if (!silent) sendRollFor(roster[id], `🚩 ${roster[id].name} забирает знамя`);
+}
+
+/** Временные ОЗ союзникам, чьи токены внутри взрыва знамени */
+async function bannerTemp(id, onPlant) {
+  const rec = roster[id];
+  const c = sheetOf(rec);
+  if (!inOBR || !(await OBR.scene.isReady())) return;
+  const [banner] = await OBR.scene.items.getItems((i) => i.metadata?.[BANNER_KEY]?.charId === id && !i.metadata[BANNER_KEY].aura);
+  if (!banner) return notify("Знамя на карте не найдено", "WARNING");
+  const { dpi, ft } = await gridInfo();
+  const r = (40 / ft) * dpi;
+  const tokens = await OBR.scene.items.getItems((i) => i.metadata?.[LINK_KEY]?.charId && i.metadata[LINK_KEY].charId !== id);
+  const inside = tokens.filter((t) => Math.hypot(t.position.x - banner.position.x, t.position.y - banner.position.y) <= r + 1)
+    .map((t) => t.metadata[LINK_KEY].charId).filter((x, i, a) => roster[x] && a.indexOf(x) === i);
+  const n = plantTemp(c);
+  if (!inside.length) return notify(onPlant ? "Знамя установлено; союзников во взрыве нет" : "Во взрыве знамени нет союзников", "INFO");
+  oneWrite(() => { for (const x of inside) updateRec(x, (s) => { s.temp = Math.max(s.temp || 0, n); }, `Знамя ${rec.name}: ${n} врем. ОЗ`); });
+  sendRollFor(rec, `🚩 Знамя ${rec.name}: ${n} временных ОЗ — ${inside.map((x) => roster[x].name).join(", ")}`, "SUCCESS");
 }
 
 function useTactic(id, name) {
@@ -3149,6 +3225,9 @@ app.addEventListener("click", (ev) => {
       ui.wbEdit = null;
       return updateState((s) => { s.wb = { ...s.wb, [w.baseName]: [...(s.wb?.[w.baseName] || []), v] }; }, `Свой бонус к урону ${w.name}: ${v}`);
     }
+    case "banner-plant": return plantBanner(d.rec).catch((e) => notify("Не удалось поставить знамя: " + e.message, "ERROR"));
+    case "banner-take": return removePlanted(d.rec).catch((e) => notify(e.message, "ERROR"));
+    case "banner-temp": return bannerTemp(d.rec).catch((e) => notify(e.message, "ERROR"));
     case "tac-banner": return updateRec(d.rec, (s) => { s.tac = { ...s.tac, banner: s.tac?.banner === false }; }, "Знамя командира");
     case "tac-folio-open": ui.folioOpen = ui.folioOpen === d.rec ? null : d.rec; return render();
     case "rage-fold": localStorage.setItem("pf2-rage-min", rageMin() ? "0" : "1"); return render();
