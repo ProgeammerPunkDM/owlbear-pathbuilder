@@ -263,3 +263,5 @@ button.ref { background: none; border: none; padding: 0; margin: 0; font: inheri
 .comp-edit label { display: flex; flex-direction: column; font-size: 11px; width: 70px; }
 .comp-edit label.wide { width: 100%; }
 .comp-edit input { width: 100%; }
+.card.rage.min { padding-top: 6px; padding-bottom: 6px; }
+.card.rage .rage-btns { display: flex; gap: 6px; align-items: center; }

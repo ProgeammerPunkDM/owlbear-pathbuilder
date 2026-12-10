@@ -1190,6 +1190,9 @@ function endRage(id, why) {
   sendRollFor(rec, `${rec.name}: ярость закончилась${why ? ` — ${why}` : ""}. Временные ОЗ ярости потеряны, новые можно получить через 1 минуту`);
 }
 
+// Свёрнута ли карточка ярости (запоминается в этом браузере; по умолчанию свёрнута)
+const rageMin = () => localStorage.getItem("pf2-rage-min") !== "0";
+
 function renderRage(c, rec) {
   if (!canRage(c)) return "";
   const can = canEditConds(rec);
@@ -1213,20 +1216,22 @@ function renderRage(c, rec) {
   const self = r?.opt ? rageSelfDamage(c, inst) : 0;
   const cd = rec.st.rageCd;
   const lock = !r && cd && combat && cd.enc === combat.id && (combat.round || 0) - cd.round < RAGE_ROUNDS;
-  return `<div class="card rage ${r ? "on" : ""}">
+  const min = rageMin();
+  const toggle = `<button class="mini rage-fold" data-action="rage-fold" title="${min ? "Развернуть" : "Свернуть"}">${min ? "▾" : "▴"}</button>`;
+  return `<div class="card rage ${r ? "on" : ""} ${min ? "min" : ""}">
     <div class="title-row"><div>
       ${r
         ? `<b>🔥 В ярости</b>${left !== null ? ` <span class="muted small">· осталось раундов: ${left}</span>` : ""}`
         : `${refBtn("Rage", { kind: "action", label: "Ярость" })} <span class="muted small">◆ · врем. ОЗ ${lock ? "через минуту" : rageTemp(c)}</span>`}
-      ${detected ? ` <span class="muted small">· инстинкт: ${esc(I?.ru || detected)}</span>` : ""}
+      ${detected && !min ? ` <span class="muted small">· инстинкт: ${esc(I?.ru || detected)}</span>` : ""}
     </div>
-    ${r
+    <div class="rage-btns">${r
       ? `<button class="mini" data-action="rage-end" data-rec="${rid}" ${dis} title="Ярость заканчивается сама: через 1 минуту, при потере сознания или в конце боя. Добровольно прекратить её нельзя.">Закончилась</button>`
-      : `<button class="danger" data-action="rage-start" data-rec="${rid}" ${dis} title="Требование: не утомлены и не в ярости">🔥 Ярость</button>`}
+      : `<button class="danger" data-action="rage-start" data-rec="${rid}" ${dis} title="Требование: не утомлены и не в ярости">🔥 Ярость</button>`}${toggle}</div>
     </div>
-    ${instChips}${optChip ? `<div class="chips">${optChip}</div>` : ""}
+    ${min ? "" : `${instChips}${optChip ? `<div class="chips">${optChip}</div>` : ""}
     <div class="muted small">+${n} урона ближним Ударам${type ? ` (${type})` : ""} (½ с быстрым оружием)${self ? ` · в конце хода ${self} урона себе` : ""}
-      · нельзя действия с признаком «концентрация», кроме ярости и Поиска${feats.length ? ` · ${esc(feats.join(" · "))}` : ""}</div>
+      · нельзя действия с признаком «концентрация», кроме ярости и Поиска${feats.length ? ` · ${esc(feats.join(" · "))}` : ""}</div>`}
   </div>`;
 }
 
@@ -3033,6 +3038,7 @@ app.addEventListener("click", (ev) => {
       ui.wbEdit = null;
       return updateState((s) => { s.wb = { ...s.wb, [w.baseName]: [...(s.wb?.[w.baseName] || []), v] }; }, `Свой бонус к урону ${w.name}: ${v}`);
     }
+    case "rage-fold": localStorage.setItem("pf2-rage-min", rageMin() ? "0" : "1"); return render();
     case "rage-start": return startRage(d.rec);
     case "rage-end": return endRage(d.rec);
     case "rage-opt": ui.rageOpt = { ...ui.rageOpt, [d.rec]: !ui.rageOpt?.[d.rec] }; return render();
