@@ -36,7 +36,7 @@ export function bulkSummary(c, gear) {
     if (AMMO.test(name)) n = Math.ceil(qty / 10); // боеприпасы: 10 штук = указанный вес
     const t = Math.round(v * 10) * n;
     tenths += t;
-    rows.push({ name, qty, kind, t });
+    rows.push({ name, qty, kind, t, each: Math.round(v * 10), ammo: AMMO.test(name) });
   };
   for (const it of gear) add(it.name, it.qty, "вещь");
   for (const w of c.weapons) if (!w.auto) add(w.baseName, w.qty || 1, "оружие");
@@ -52,4 +52,5 @@ export function bulkSummary(c, gear) {
   return { bulk, light: light % 10, limit, max, state: bulk > max ? "over" : bulk > limit ? "enc" : "ok", unknown, rows, total10: tenths };
 }
 
-export const fmtBulk = (t) => (t === 0 ? "—" : t < 10 ? `${t} L` : `${Math.floor(t / 10)}${t % 10 ? ` + ${t % 10} L` : ""}`);
+/** Вес в десятых → «0.1», «1», «2.3» — как в Pathbuilder */
+export const fmtBulk = (t) => (t === 0 ? "0" : String(Math.round(t) / 10).replace(".", ","));

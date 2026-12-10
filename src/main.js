@@ -1834,15 +1834,15 @@ function renderBulk(c, rec) {
   const state = b.state === "over" ? `<b class="bad">больше максимума — нести нельзя</b>`
     : b.state === "enc" ? `<b class="bad">Перегружен</b> <span class="muted small">(Неуклюжесть 1, скорость −10 фт)</span>` : `<span class="ok">в норме</span>`;
   const open = ui.bulkOpen === rec.id;
-  return `<div class="card bulk"><div class="title-row"><div class="wname">Нагрузка: ${b.bulk}${b.light ? ` + ${b.light} L` : ""} / ${b.limit}
+  return `<div class="card bulk"><div class="title-row"><div class="wname" title="По правилам лёгкие предметы (0,1) считаются по 10 штук = 1 Вес: для предела учитывается ${b.bulk}">Нагрузка: ${fmtBulk(b.total10)} / ${b.limit}
       <span class="muted small">(максимум ${b.max})</span></div>
       <button class="mini" data-action="bulk-open" data-rec="${rid}">${open ? "Скрыть" : "Подробно"}</button></div>
     <div class="hpbar small bulkbar ${b.state}"><div class="fill" style="width:${pct}%"></div><span>${state}</span></div>
     <label class="muted small"><input type="checkbox" data-action="bulk-auto" data-rec="${rid}" ${rec.st.bulkOff ? "" : "checked"} ${canEditConds(rec) ? "" : "disabled"}/>
       автоматически ставить «Перегружен»</label>
-    ${open ? `<div class="bulk-rows">${b.rows.map((r) => `<div class="feat"><span class="lvl">${r.qty}×</span>${esc(r.name)} <span class="muted small">${esc(r.kind)}</span><span class="sp"></span>${esc(fmtBulk(r.t))}</div>`).join("")}
+    ${open ? `<div class="bulk-rows">${b.rows.map((r) => `<div class="feat"><span class="lvl">${r.qty}×</span>${esc(r.name)} <span class="muted small">${esc(r.kind)}</span><span class="sp"></span>${r.qty > 1 && !r.ammo ? `${fmtBulk(r.each)} × ${r.qty} = ` : ""}${esc(fmtBulk(r.t))}</div>`).join("")}
       ${b.unknown.length ? `<div class="muted small">Вес не найден (не учтён): ${esc(b.unknown.join(", "))}</div>` : ""}
-      <div class="muted small">Предел: 5 + Сила, максимум: 10 + Сила. 10 лёгких (L) предметов = 1 Вес. Рюкзак и сумки не учитываются.</div></div>` : ""}
+      <div class="muted small">Предел: 5 + Сила, максимум: 10 + Сила. Лёгкий предмет (L) = 0,1; по правилам 10 лёгких = 1 Вес. Рюкзак и сумки не учитываются.</div></div>` : ""}
   </div>`;
 }
 
