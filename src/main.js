@@ -757,7 +757,50 @@ function renderParty() {
         <button class="mini" data-action="party-report" title="Итоги текущей сессии текстом">📋 Отчёт о сессии</button></div>`
     : "";
   const report = ui.report ? renderReport() : "";
-  return head + views + report + (isGM() && ui.partyView === "table" ? renderPartyTable(list) : list.map(partyCard).join(""));
+  return head + views + report + renderPartyLuck() + (isGM() && ui.partyView === "table" ? renderPartyTable(list) : list.map(partyCard).join(""));
+}
+
+/** Общая статистика бросков группы: по каждому персонажу и итог. Текущая сессия — из счётчиков, все сессии — из облака */
+function renderPartyLuck() {
+  const all = ui.luckAll; // null — текущая сессия; { loading } | { rows: Map } — все сессии
+  const recs = Object.values(roster).sort(byName);
+  const rowsData = all?.rows ? recs.map((r) => [r, all.rows.get(r.id)]) : recs.map((r) => [r, stats[r.id]?.s === session.n ? stats[r.id] : null]);
+  const used = rowsData.filter(([, v]) => v && (v.n || v.de));
+  const tot = { n: 0, sum: 0, n20: 0, n1: 0, ds: 0, de: 0 };
+  for (const [, v] of used) for (const k of Object.keys(tot)) tot[k] += v[k] || 0;
+  const cell = (v) => `<td>${v.n ? (v.sum / v.n).toFixed(1) : "—"}</td><td>${v.n}</td><td>${v.n20}</td><td>${v.n1}</td><td>${v.de ? Math.round((v.ds / v.de) * 100) + "%" : "—"}</td>`;
+  const best = used.filter(([, v]) => v.n).sort((a, b) => b[1].sum / b[1].n - a[1].sum / a[1].n)[0];
+  const open = ui.luckOpen !== false;
+  const body = all?.loading ? `<p class="muted small">Загружаю историю бросков…</p>` : all?.error ? `<div class="status small">${esc(all.error)}</div>`
+    : used.length ? `<table class="tbl"><tr><th></th><th>ср. d20</th><th>d20</th><th>20</th><th>1</th><th>кубы</th></tr>
+        ${used.map(([r, v]) => `<tr><td>${esc(r.name)}${best && best[0] === r ? " 🍀" : ""}</td>${cell(v)}</tr>`).join("")}
+        <tr class="tot"><td><b>Вся группа</b></td>${cell(tot)}</tr></table>
+        <div class="muted small">ср. d20 — средний результат кубика без модификаторов (норма 10,5); кубы — сумма кубов урона и лечения относительно среднего.</div>`
+    : `<p class="muted small">${all ? "В истории бросков нет." : "В этой сессии бросков ещё не было."}</p>`;
+  return `<div class="card luck-card"><div class="title-row"><div class="wname">🎲 Броски группы</div>
+      <span><button class="chip ${all ? "" : "on"}" data-action="luck-cur">Сессия №${session.n}</button>
+      ${cloudOn() ? `<button class="chip ${all ? "on" : ""}" data-action="luck-all" title="Из облачной истории">Все сессии</button>` : ""}
+      <button class="mini" data-action="luck-toggle">${open ? "▴" : "▾"}</button></span></div>
+    ${open ? body : ""}</div>`;
+}
+
+async function loadLuckAll() {
+  ui.luckAll = { loading: true }; render();
+  try {
+    const rows = new Map();
+    await Promise.all(Object.keys(roster).map(async (id) => {
+      const v = { n: 0, sum: 0, n20: 0, n1: 0, ds: 0, de: 0 };
+      for (const e of await listRollsCloud(id)) {
+        if (!e.data) continue;
+        const ds = Array.isArray(e.data.d20s) ? e.data.d20s : typeof e.data.d20 === "number" ? [e.data.d20] : [];
+        for (const d of ds) { v.n++; v.sum += d; if (d === 20) v.n20++; if (d === 1) v.n1++; }
+        if (e.data.diceExp) { v.ds += e.data.diceSum; v.de += e.data.diceExp; }
+      }
+      rows.set(id, v);
+    }));
+    ui.luckAll = { rows };
+  } catch (e) { ui.luckAll = { error: "Не удалось загрузить историю: " + e.message }; }
+  render();
 }
 
 function renderForeign() {
@@ -3554,6 +3597,9 @@ app.addEventListener("click", (ev) => {
       return;
     }
     case "party-report": return buildReport();
+    case "luck-cur": ui.luckAll = null; return render();
+    case "luck-all": return loadLuckAll();
+    case "luck-toggle": ui.luckOpen = ui.luckOpen === false; return render();
     case "report-close": ui.report = null; return render();
     case "report-copy": return copyReport();
     case "inv-add": return invAdd(d.rec);
