@@ -44,6 +44,8 @@ let roster = {}; // id -> запись персонажа в комнате
 let ui = { tab: "main", hidden: false, skillFilter: "", log: [], status: "", busy: false };
 let settings = {}; // { freeArchetype, cloud: { url, key, campaign } }
 let session = { n: 1 };
+let graves = {}; // charId -> запись кладбища (ключи NS/grave/…)
+const GRAVE_PREFIX = NS + "/grave/";
 let stats = {}; // charId -> удача за текущую сессию (сумма счётчиков всех окон)
 // Счётчики удачи: у каждого окна расширения свой ключ в комнате (STATS_PREFIX + charId + "~" + окно),
 // чтобы броски игрока и ГМ за одного персонажа не затирали друг друга. Показываем сумму.
@@ -158,6 +160,8 @@ function readMeta(meta) {
   settings = meta?.[SETTINGS_KEY] || {};
   session = meta?.[SESSION_KEY] || { n: 1 };
   combat = meta?.[COMBAT_KEY] || null;
+  graves = {};
+  for (const [k, v] of Object.entries(meta || {})) if (k.startsWith(GRAVE_PREFIX) && v) graves[k.slice(GRAVE_PREFIX.length)] = v;
   statShards = {};
   for (const [k, v] of Object.entries(meta || {})) {
     if (!k.startsWith(STATS_PREFIX) || !v) continue;
@@ -635,7 +639,7 @@ function renderAsk() {
 // ---------- отрисовка ----------
 const TABS = [
   ["main", "Лист"], ["skills", "Навыки"], ["attacks", "Атаки"], ["kin", "Импульсы"], ["spells", "Магия"],
-  ["tac", "Тактики"], ["feats", "Черты"], ["gear", "Вещи"], ["comp", "Спутники"], ["history", "История"], ["combat", "Бой"], ["party", "Группа"], ["chars", "⚙"],
+  ["tac", "Тактики"], ["feats", "Черты"], ["gear", "Вещи"], ["comp", "Спутники"], ["history", "История"], ["combat", "Бой"], ["party", "Группа"], ["grave", "🪦"], ["chars", "⚙"],
 ];
 
 function render() {
@@ -650,14 +654,16 @@ function render() {
     .filter(([k]) => k !== "kin" || (c && isKineticist(c)))
     .filter(([k]) => k !== "spells" || (c && (c.casters.length || c.focus.length)))
     .filter(([k]) => k !== "tac" || (c && (isCommander(c) || folioOf(c, rec.st).list.length)))
+    .filter(([k]) => k !== "grave" || Object.keys(graves).length || ui.bury || ui.tab === "grave")
     .filter(([k]) => k !== "comp" || (c && (companionsOf(c, rec.st).length || hasFeat(c, /familiar|companion|eidolon/i) || ui.tab === "comp")))
-    .map(([k, l]) => `<button class="tab ${ui.tab === k ? "on" : ""}" data-tab="${k}" ${k === "chars" ? `title="Персонажи"` : ""}>${l}</button>`)
+    .map(([k, l]) => `<button class="tab ${ui.tab === k ? "on" : ""}" data-tab="${k}" ${k === "chars" ? `title="Персонажи"` : k === "grave" ? `title="Кладбище персонажей"` : ""}>${l}</button>`)
     .join("");
 
   let body;
   if (ui.tab === "chars") body = renderChars();
   else if (ui.tab === "party") body = renderParty();
   else if (ui.tab === "combat") body = renderCombat();
+  else if (ui.tab === "grave") body = renderGrave();
   else if (!c) body = renderWaiting(rec);
   else if (ui.tab === "skills") body = renderSkills(c);
   else if (ui.tab === "attacks") body = renderSituation(c, rec) + renderAttacks(c, rec);
@@ -668,7 +674,7 @@ function render() {
   else if (ui.tab === "gear") body = renderGear(c, rec);
   else if (ui.tab === "comp") body = renderCompanions(c, rec);
   else if (ui.tab === "tac") body = renderTactics(c, rec);
-  else body = renderMain(c, rec.st);
+  else body = deathBanner(rec) + renderMain(c, rec.st);
 
   app.innerHTML = `
     ${c ? renderHeader(c, rec.st) : `<div class="header"><div class="title">Pathfinder 2e · Pathbuilder</div>
@@ -837,6 +843,7 @@ function renderChars() {
       </div>
       <div class="char-tools">
         ${isGM() ? ownerSelect(rec) : ""}
+        ${isGM() || rec.owner === ctx.playerId ? `<button class="mini" data-action="bury-ask" data-rec="${esc(rec.id)}" title="Похоронить: перенести на кладбище">⚰</button>` : ""}
         ${rec.pbId && (isGM() || rec.createdBy === ctx.playerId) ? `<button class="mini" data-refresh="${esc(rec.pbId)}" title="Обновить из Pathbuilder (прогресс сохранится)">⟳</button>` : ""}
         ${canDelete ? `<button class="mini" data-delete="${esc(rec.id)}" title="Удалить из комнаты">🗑</button>` : ""}
       </div></div>`;
@@ -917,6 +924,96 @@ function renderHeader(c, e) {
 function stat(label, value, action, title = "") {
   return `<button class="stat" data-roll="${esc(label)}" data-mod="${value}" ${title ? `title="${esc(title)}"` : ""}>
     <div class="v">${fmtMod(value)}</div><div class="l">${esc(label)}</div></button>`;
+}
+
+/** Погиб ли персонаж: «При смерти» дошло до предела (4 − Обречён) */
+const isDead = (rec) => { const k = rec?.st?.conds || {}; return !!k.dying && k.dying >= 4 - (k.doomed || 0); };
+
+function deathBanner(rec) {
+  if (!isDead(rec)) return "";
+  const can = isGM() || rec.owner === ctx.playerId;
+  return `<div class="card dead-card">☠ <b>${esc(rec.name)} погиб.</b>
+    ${can ? `<button data-action="bury-ask" data-rec="${esc(rec.id)}">⚰ Похоронить</button>` : `<span class="muted small">ГМ может перенести персонажа на кладбище.</span>`}</div>`;
+}
+
+// ---------- кладбище ----------
+const fmtDate = (t) => new Date(t).toLocaleDateString("ru", { day: "numeric", month: "long", year: "numeric" });
+
+function renderGrave() {
+  const form = ui.bury && roster[ui.bury] ? (() => {
+    const rec = roster[ui.bury];
+    const k = rec.st?.conds || {};
+    const guess = isDead(rec) ? `При смерти ${k.dying}` : "";
+    return `<div class="card bury-form"><div class="wname">⚰ Похоронить ${esc(rec.name)}</div>
+      <label class="small muted">Причина смерти</label>
+      <input id="buryCause" placeholder="Пал от когтей мантикоры" value="${esc(guess)}"/>
+      <label class="small muted">Эпитафия</label>
+      <textarea id="buryEpi" rows="2" placeholder="Он хотя бы попытался открыть тот сундук"></textarea>
+      <div class="row-actions"><button class="danger" data-action="bury-do" data-rec="${esc(rec.id)}">Похоронить</button>
+        <button data-action="bury-cancel">Отмена</button></div>
+      <div class="muted small">Персонаж уйдёт из комнаты на кладбище. ГМ сможет его воскресить — с 1 ОЗ и всем прогрессом.</div></div>`;
+  })() : "";
+  const list = Object.values(graves).sort((a, b) => b.died - a.died);
+  const stones = list.map((g) => {
+    const can = isGM() || g.owner === ctx.playerId;
+    const editing = ui.graveEdit === g.id;
+    const L = g.luck && g.luck.n ? `🎲 последняя сессия: ср. d20 ${(g.luck.sum / g.luck.n).toFixed(1)} · нат.20 ×${g.luck.n20} · нат.1 ×${g.luck.n1}` : "";
+    return `<div class="card tomb">
+      <div class="tomb-cross">✝</div>
+      <div class="tomb-name">${esc(g.name)}</div>
+      <div class="muted small">${esc([g.ancestry, g.className].filter(Boolean).join(" "))}, ${g.level} ур.${g.ownerName ? ` · игрок ${esc(g.ownerName)}` : ""}</div>
+      <div class="small">Пал ${fmtDate(g.died)} · сессия №${esc(g.session)}</div>
+      ${g.cause ? `<div class="tomb-cause">${esc(g.cause)}</div>` : ""}
+      ${editing ? `<textarea id="graveEpi" rows="2">${esc(g.epitaph || "")}</textarea>
+          <div class="row-actions"><button data-action="grave-epi-save" data-rec="${esc(g.id)}">Сохранить</button><button data-action="grave-epi-cancel">Отмена</button></div>`
+        : g.epitaph ? `<div class="tomb-epi">«${esc(g.epitaph)}»</div>` : ""}
+      ${L ? `<div class="muted small">${L}</div>` : ""}
+      ${can && !editing ? `<div class="row-actions tomb-tools">
+        <button class="mini" data-action="grave-epi" data-rec="${esc(g.id)}">✎ Эпитафия</button>
+        ${isGM() ? `<button class="mini" data-action="grave-revive" data-rec="${esc(g.id)}" ${g.rec ? "" : "disabled"}>✨ Воскресить</button>
+        <button class="mini" data-action="grave-forget" data-rec="${esc(g.id)}">Убрать</button>` : ""}</div>` : ""}
+    </div>`;
+  }).join("");
+  return form + (stones || (form ? "" : `<p class="muted">Кладбище пусто. Пусть так и остаётся.</p>`));
+}
+
+function bury(id) {
+  const rec = roster[id];
+  if (!rec) return;
+  const cause = document.getElementById("buryCause")?.value.trim() || "";
+  const epitaph = document.getElementById("buryEpi")?.value.trim() || "";
+  const entry = {
+    id, name: rec.name, ancestry: rec.ancestry || "", className: rec.className || "", level: rec.level,
+    owner: rec.owner || null, ownerName: rec.ownerName || "", died: Date.now(), session: session.n, cause, epitaph,
+    luck: stats[id]?.s === session.n ? stats[id] : null, rec,
+  };
+  logEvent("state", `⚰ Похоронен${cause ? ": " + cause : ""}`, null, rec);
+  delete roster[id];
+  graves[id] = entry;
+  ui.bury = null; ui.tab = "grave";
+  if (activeRec()?.id === id) setActive(Object.keys(roster)[0] || null);
+  setMeta({ [GRAVE_PREFIX + id]: entry, [CHAR_PREFIX + id]: undefined });
+  sendRollFor(null, `🪦 ${entry.name} покоится на кладбище${cause ? ` — ${cause}` : ""}${epitaph ? `. «${epitaph}»` : ""}`, "ERROR");
+  render();
+}
+
+function revive(id) {
+  const g = graves[id];
+  if (!g?.rec) return;
+  askConfirm(`Воскресить ${g.name}? Персонаж вернётся в комнату с 1 ОЗ, без «При смерти» и «Без сознания».`, "Воскресить", () => {
+    const rec = structuredClone(g.rec);
+    rec.st ||= {};
+    rec.st.hp = 1; rec.st.temp = 0;
+    const k = { ...(rec.st.conds || {}) };
+    delete k.dying; delete k.unconscious;
+    rec.st.conds = k;
+    delete graves[id];
+    roster[id] = rec;
+    setMeta({ [CHAR_PREFIX + id]: rec, [GRAVE_PREFIX + id]: undefined });
+    logEvent("state", "✨ Воскрешён", null, rec);
+    sendRollFor(rec, `✨ ${rec.name} возвращается из мёртвых!`, "SUCCESS");
+    render();
+  });
 }
 
 function renderMain(c, e) {
@@ -3605,6 +3702,24 @@ app.addEventListener("click", (ev) => {
     case "inv-add": return invAdd(d.rec);
     case "give-do": return giveItem(d.rec, d.kind, d.name);
     case "give-cancel": ui.give = null; return render();
+    case "bury-ask": ui.bury = d.rec; ui.tab = "grave"; return render();
+    case "bury-cancel": ui.bury = null; return render();
+    case "bury-do": return bury(d.rec);
+    case "grave-revive": return revive(d.rec);
+    case "grave-forget": {
+      const g = graves[d.rec];
+      return askConfirm(`Убрать могилу ${g?.name} с кладбища насовсем?`, "Убрать", () => { delete graves[d.rec]; setMeta({ [GRAVE_PREFIX + d.rec]: undefined }); render(); });
+    }
+    case "grave-epi": ui.graveEdit = d.rec; return render();
+    case "grave-epi-cancel": ui.graveEdit = null; return render();
+    case "grave-epi-save": {
+      const g = graves[d.rec];
+      if (!g) return;
+      const v = { ...g, epitaph: document.getElementById("graveEpi")?.value.trim() || "" };
+      graves[d.rec] = v; ui.graveEdit = null;
+      setMeta({ [GRAVE_PREFIX + d.rec]: v });
+      return render();
+    }
     case "stats-sync": {
       const h = ui.histStats;
       if (!h || h.charId !== d.rec) return;

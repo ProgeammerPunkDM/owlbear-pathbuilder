@@ -275,3 +275,11 @@ button.ref { background: none; border: none; padding: 0; margin: 0; font: inheri
 .pen { color: #e07a5f; font-weight: 600; }
 .give-row { margin: 2px 0 8px 26px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .luck-card .tbl td, .luck-card .tbl th { padding: 2px 6px; text-align: right; } .luck-card .tbl td:first-child { text-align: left; } .luck-card .tot td { border-top: 1px solid rgba(255,255,255,.2); }
+.dead-card { border-left: 3px solid #8b1e1e; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.bury-form input, .bury-form textarea, .tomb textarea { width: 100%; box-sizing: border-box; margin: 2px 0 6px; }
+.tomb { text-align: center; border-radius: 40px 40px 8px 8px; padding-top: 14px; background: linear-gradient(180deg, rgba(160,160,175,.18), rgba(120,120,135,.08)); }
+.tomb-cross { font-size: 20px; opacity: .6; }
+.tomb-name { font-size: 17px; font-weight: 700; letter-spacing: .03em; }
+.tomb-cause { margin-top: 4px; font-size: 13px; }
+.tomb-epi { margin: 6px 0; font-style: italic; opacity: .85; }
+.tomb-tools { justify-content: center; }
