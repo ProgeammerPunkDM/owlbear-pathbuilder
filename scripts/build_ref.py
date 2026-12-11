@@ -92,7 +92,7 @@ entries = collections.defaultdict(list)
 TACTICS = {}  # тактики командира: название → [действия, уровень доступа, частота, признаки]
 BULK = {}  # вес предметов: название → вес (0.1 = L)
 HEAL = {}  # лечащие расходники: название → формула
-ARMOR_SPEED = {}  # доспехи со штрафом скорости: норм. название → [штраф, требование Силы]
+ARMOR_SPEED = {}  # доспехи: норм. название → [штраф скорости, требование Силы (мод.), штраф проверок, признаки]
 SHIELDS = {}  # щиты: [название, бонус КБ, твёрдость, ОЗ, порог поломки]
 count = 0
 for pack, kind in PACKS.items():
@@ -146,8 +146,9 @@ for pack, kind in PACKS.items():
         if kind == "item" and d.get("type") == "shield" and s.get("hp", {}).get("max"):
             hp = s["hp"]["max"]
             SHIELDS[norm(d["name"])] = [d["name"], s.get("acBonus", 0), s.get("hardness", 0), hp, hp // 2, s.get("speedPenalty") or 0]
-        if kind == "item" and d.get("type") == "armor" and s.get("speedPenalty"):
-            ARMOR_SPEED[norm(d["name"])] = [s["speedPenalty"], s.get("strength") or 0]
+        if kind == "item" and d.get("type") == "armor" and (s.get("speedPenalty") or s.get("checkPenalty")):
+            _tr = [t for t in (s.get("traits") or {}).get("value", []) if t in ("flexible", "noisy", "bulwark")]
+            ARMOR_SPEED[norm(d["name"])] = [s.get("speedPenalty") or 0, s.get("strength") or 0, s.get("checkPenalty") or 0, _tr]
         if kind == "item":
             pr = (s.get("price") or {}).get("value") or {}
             if pr: e["pr"] = " ".join(f"{v} {k}" for k, v in pr.items() if v)

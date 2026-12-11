@@ -83,6 +83,17 @@ export async function listEventsCloud(charId, limit = 500) {
   return rows.map((r) => ({ id: r.id, charId: r.char_id, t: Number(r.t), kind: r.kind, by: r.by_name, session: r.session, text: r.text, data: r.data }));
 }
 
+/** Все броски персонажа (только сессия и данные) — для «Удачи по сессиям», постранично, без лимита в 500 событий */
+export async function listRollsCloud(charId) {
+  const out = [];
+  for (let off = 0; off < 50000; off += 1000) {
+    const rows = await req(`events?campaign=${eq(cfg.campaign)}&char_id=${eq(charId)}&kind=eq.roll&select=session,data&order=t&limit=1000&offset=${off}`);
+    out.push(...rows.map((r) => ({ kind: "roll", session: r.session, data: r.data })));
+    if (rows.length < 1000) break;
+  }
+  return out;
+}
+
 /** Полная копия кампании одним JSON */
 export async function exportCloud() {
   const c = eq(cfg.campaign);

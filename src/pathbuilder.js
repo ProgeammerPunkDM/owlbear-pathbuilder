@@ -112,13 +112,20 @@ export function computeCharacter(b) {
   let ac = num(b.acTotal?.acTotal, 0);
   if (!ac) ac = 10 + abil.dex + profBonus(P.unarmored);
 
+  const specOf = (rank) => {
+    const sp = (b.specials || []).join("|");
+    return /greater weapon specialization/i.test(sp) ? ({ 4: 4, 6: 6, 8: 8 }[rank] || 0)
+      : /weapon specialization/i.test(sp) ? ({ 4: 2, 6: 3, 8: 4 }[rank] || 0) : 0;
+  };
   const weapons = (b.weapons || []).map((w) => {
     const dice = 1 + (STRIKING[w.str] || 0) + (w.increasedDice ? 1 : 0);
-    const attack =
-      typeof w.attack === "number"
+    // Оружие, переданное другим персонажем: атаку и урон считаем по характеристикам и владению получателя
+    const recv = w.recv ? { attack: abil[w.ab] ?? abil.str, dmg: (w.sd ? abil.str : 0) + specOf(num(P[w.prof])) } : null;
+    const attack = recv ? recv.attack + profBonus(P[w.prof]) + num(w.pot)
+      : typeof w.attack === "number"
         ? w.attack
         : abil.str + profBonus(P[w.prof]) + num(w.pot);
-    const dmgBonus = num(w.damageBonus);
+    const dmgBonus = recv ? recv.dmg : num(w.damageBonus);
     // Какой характеристикой атакует оружие (в экспорте этого нет — выводим из бонуса атаки)
     const usedMod = attack - profBonus(P[w.prof]) - num(w.pot);
     const ability = usedMod === abil.dex && abil.dex !== abil.str ? "dex" : "str";
@@ -140,6 +147,7 @@ export function computeCharacter(b) {
       pot: num(w.pot),
       strTier: STRIKING[w.str] || 0,
       qty: num(w.qty, 1),
+      ...(w.recv ? { recv: true, from: w.from || "" } : {}),
     };
   });
 
@@ -151,9 +159,7 @@ export function computeCharacter(b) {
     const strTier = /major striking/i.test(wraps) ? 3 : /greater striking/i.test(wraps) ? 2 : /striking/i.test(wraps) ? 1 : 0;
     const rank = num(P.unarmed);
     const ability = abil.dex > abil.str ? "dex" : "str"; // кулак — точное оружие
-    const specials = (b.specials || []).join("|");
-    const spec = /greater weapon specialization/i.test(specials) ? ({ 4: 4, 6: 6, 8: 8 }[rank] || 0)
-      : /weapon specialization/i.test(specials) ? ({ 4: 2, 6: 3, 8: 4 }[rank] || 0) : 0;
+    const spec = specOf(rank);
     const dmgBonus = abil.str + spec;
     const dice = `${1 + strTier}d4`;
     weapons.push({
@@ -245,7 +251,7 @@ export function computeCharacter(b) {
     classDC,
     weapons,
     armor: (b.armor || []).map((a) => ({
-      name: a.display || a.name, baseName: a.name, worn: !!a.worn, prof: a.prof || "", pot: num(a.pot),
+      name: a.display || a.name, baseName: a.name, worn: !!a.worn, ...(a.recv ? { recv: true, from: a.from || "" } : {}), prof: a.prof || "", pot: num(a.pot),
       // Всё, где Pathbuilder может указать руну (у щитов — руна укрепления)
       runeText: [a.display, a.res, a.pot, ...(Array.isArray(a.runes) ? a.runes : [])].filter((x) => x !== undefined && x !== null && x !== "" && x !== 0).map(String),
       res: a.res || "", runes: (Array.isArray(a.runes) ? a.runes : []).filter(Boolean).map(String),

@@ -8,7 +8,7 @@ import { diffBuilds } from "./diff.js";
 import { CONDITIONS, ORDER, expand, penalties, applyConditions, label as condLabel, describe as condDescribe } from "./conditions.js";
 import {
   configure, cloudOn, campaign, testCloud, saveRecCloud, saveBuildCloud, addVersionCloud, addEventCloud,
-  listEventsCloud, listSessionEventsCloud, listCharsCloud, getBuildCloud, exportCloud, adminStatus, adminVerify, adminSetPassword, deleteCharCloud, clearHistoryCloud,
+  listEventsCloud, listRollsCloud, listSessionEventsCloud, listCharsCloud, getBuildCloud, exportCloud, adminStatus, adminVerify, adminSetPassword, deleteCharCloud, clearHistoryCloud,
 } from "./cloud.js";
 import {
   ELEMENTS, dmgRu, TRAIT_RU, JUNCTIONS, JUNCTION_KINDS, junctionsOf, hasJunction, skillJunctionBonus, dieUp, VERSATILE_BLASTS, isKineticist, blastDice, attenuator, characterImpulses, detectElements, evalFormula, SAVE_RU, actionsGlyph,
@@ -65,20 +65,27 @@ function charOf(rec) {
   const b = rec && getBuild(rec.id);
   if (!b) return null;
   const gone = rec.st?.gone || {};
-  const key = b.v + JSON.stringify(rec.fa || {}) + JSON.stringify(gone);
+  const recv = rec.st?.recv || {};
+  const key = b.v + JSON.stringify(rec.fa || {}) + JSON.stringify(gone) + JSON.stringify(recv) + JSON.stringify(rec.st?.wqty || {});
   const hit = computed.get(rec.id);
   if (hit && hit.key === key) return hit.c;
-  const c = withoutGone(computeCharacter(withExtras(b.build, rec.fa)), gone);
+  // Полученные от других персонажей оружие и доспехи — как будто они есть в билде
+  const build = (recv.weapons?.length || recv.armor?.length)
+    ? { ...b.build, weapons: [...(b.build.weapons || []), ...(recv.weapons || [])], armor: [...(b.build.armor || []), ...(recv.armor || [])] }
+    : b.build;
+  const c = withoutGone(computeCharacter(withExtras(build, rec.fa)), gone, rec.st?.wqty);
   computed.set(rec.id, { key, c });
   return c;
 }
 /** Убранные игроком вещи (st.gone: { gear, armor, weapon } — списки названий) не попадают в лист */
-function withoutGone(c, gone) {
+function withoutGone(c, gone, wqty = {}) {
   const g = (k) => new Set(gone[k] || []);
   const gear = g("gear"), armor = g("armor"), weapon = g("weapon");
-  if (!gear.size && !armor.size && !weapon.size) return c;
+  if (!gear.size && !armor.size && !weapon.size && !Object.keys(wqty).length) return c;
   const keep = (k, set) => (c[k] || []).filter((x) => !set.has(x.name));
-  return { ...c, equipment: keep("equipment", gear), armor: keep("armor", armor), weapons: (c.weapons || []).filter((w) => w.auto || !weapon.has(w.name)) };
+  const weapons = (c.weapons || []).filter((w) => w.auto || w.recv || !weapon.has(w.name))
+    .map((w) => (!w.recv && wqty[w.name] != null ? { ...w, qty: wqty[w.name] } : w)); // часть одинакового оружия отдали
+  return { ...c, equipment: keep("equipment", gear), armor: keep("armor", armor), weapons };
 }
 /** Убрать / вернуть вещь из билда */
 function goneToggle(id, kind, name, back) {
@@ -94,11 +101,26 @@ const GONE_RU = { gear: "снаряжение", armor: "доспех/щит", we
 /** Лист с учётом состояний (все числа уже со штрафами) */
 const sheetOf = (rec) => shieldAdjust(rageAdjust(kinAdjust(gearSpeed(applyConditions(charOf(rec), condsOf(rec)), rec), rec), rec), rec);
 /** Скорость с учётом штрафов доспеха и щита */
+const ARMOR_SKILLS = ["acrobatics", "athletics", "stealth", "thievery"]; // навыки Силы и Ловкости
 function gearSpeed(c, rec) {
   if (!c) return c;
   const p = speedPenalties(c, rec?.st?.shield);
-  if (!p.total) return c;
-  return { ...c, speed: Math.max(5, c.speed + p.total), notes: { ...c.notes, Скорость: [c.notes?.Скорость, ...p.parts].filter(Boolean).join(", ") } };
+  if (!p.parts.length && !p.check && !p.bulwark) return c;
+  const notes = { ...c.notes };
+  const add = (k, t) => { notes[k] = [notes[k], t].filter(Boolean).join(", "); };
+  for (const t of p.parts) add("Скорость", t);
+  let skills = c.skills;
+  if (p.check) {
+    const hit = (s) => ARMOR_SKILLS.includes(s.key) && !p.check.skip.includes(s.key) && (!p.check.onlyStealth || s.key === "stealth");
+    skills = c.skills.map((s) => {
+      if (!hit(s)) return s;
+      const t = `−${-p.check.pen} доспех ${p.check.name}${p.check.onlyStealth ? " (шумный)" : ""}`;
+      add(s.label, t);
+      return { ...s, value: s.value + p.check.pen, armorPen: p.check.pen };
+    });
+  }
+  if (p.bulwark) add(c.saves.reflex.label, "бастион: против урона +3 вместо Ловкости");
+  return { ...c, speed: Math.max(5, c.speed + p.total), skills, notes };
 }
 /** Состояния персонажа + «Перегружен» от нагрузки (не сохраняется, считается на лету) */
 function condsOf(rec) {
@@ -206,6 +228,17 @@ function addStats(charId, fn) {
   stats[charId] = s;
   if (batch) { batch[STATS_PREFIX + charId] = s; return; }
   setMeta({ [STATS_PREFIX + charId]: s }).catch(() => {});
+}
+/** Учесть броски d20 (и кубы урона/лечения) в личной статистике; вернуть поля для истории */
+function statD20(rec, d20s, luck) {
+  if (!rec) return {};
+  const ds = d20s.filter((d) => typeof d === "number");
+  if (!ds.length && !luck?.exp) return {};
+  addStats(rec.id, (s) => {
+    for (const d of ds) { s.n++; s.sum += d; if (d === 20) s.n20++; if (d === 1) s.n1++; }
+    if (luck?.exp) { s.ds += luck.sum; s.de += luck.exp; }
+  });
+  return { ...(ds.length === 1 ? { d20: ds[0] } : ds.length ? { d20s: ds } : {}), ...(luck?.exp ? { diceSum: luck.sum, diceExp: luck.exp } : {}) };
 }
 /** Несколько изменений комнаты — одной записью (чтобы второе не потерялось) */
 function oneWrite(fn) {
@@ -639,7 +672,11 @@ function healthHtml(rec) {
 
 /** Сводка персонажа с учётом состояний (для группы) */
 function effSummary(rec) {
-  const base = effSummaryConds(rec);
+  let base = effSummaryConds(rec);
+  // Скорость — с доспехом, щитом, яростью и состояниями, если лист посчитан (как на вкладке «Лист»)
+  const sh = charOf(rec) && sheetOf(rec);
+  if (sh) base = { ...base, speed: sh.speed };
+  else if (condsOf(rec)?.encumbered) base = { ...base, speed: Math.max(5, base.speed - 10) };
   const sb = rec.st?.shield?.raised ? shieldAcBonus(shieldStats(charOf(rec), rec.st.shield), rec.st.shield) : 0;
   return sb ? { ...base, ac: base.ac + sb } : base;
 }
@@ -859,8 +896,8 @@ function renderSkills(c) {
   const rows = c.skills
     .filter((s) => !f || s.label.toLowerCase().includes(f) || s.en.toLowerCase().includes(f))
     .map(
-      (s) => `<button class="line ${s.rank ? "" : "dim"}" data-roll="${esc(s.label)}" data-mod="${s.value}" title="${esc(s.en)}">
-        ${rankBadge(s.rank)}<span class="name">${esc(s.label)}</span>
+      (s) => `<button class="line ${s.rank ? "" : "dim"}" data-roll="${esc(s.label)}" data-mod="${s.value}" title="${esc(s.en + (c.notes?.[s.label] ? " — учтено: " + c.notes[s.label] : ""))}">
+        ${rankBadge(s.rank)}<span class="name">${esc(s.label)}${s.armorPen ? ` <span class="pen small" title="Штраф доспеха к проверкам">−${-s.armorPen}🛡</span>` : ""}</span>
         <span class="ab-tag">${ABILITIES.find((a) => a[0] === s.ability)[1]}</span>
         <span class="mod">${fmtMod(s.value)}</span></button>`
     )
@@ -2105,6 +2142,90 @@ function invAdd(id) {
   updateRec(id, (s) => { s.inv ||= {}; s.inv[name] = { b: null, q, x: 1 }; }, `Снаряжение: добавлено ${name} ×${q}`, { item: name, d: q });
 }
 
+/** Передать вещь другому персонажу: у отдающего убывает, у получателя прибавляется — одной записью */
+function giveItem(fromId, kind, name) {
+  const from = roster[fromId];
+  const toId = document.getElementById("giveTo")?.value;
+  const to = roster[toId];
+  const c = charOf(from);
+  if (!from || !to || !c || !canEditConds(from)) return;
+  const b = getBuild(fromId)?.build || {};
+  const q = Math.max(1, parseInt(document.getElementById("giveQty")?.value, 10) || 1);
+  let label = name, ok = false;
+  oneWrite(() => {
+    if (kind === "gear") {
+      const item = gearList(c, from).find((x) => x.name === name);
+      if (!item || item.qty < 1) return;
+      const n = Math.min(q, item.qty), next = item.qty - n;
+      label = `${name} ×${n}`;
+      updateRec(fromId, (s) => {
+        s.inv ||= {};
+        s.inv[name] = item.extra ? { b: null, q: next, x: 1 } : { b: item.base, q: next };
+        if (item.extra && !next) delete s.inv[name];
+        if (!item.extra && next === item.base) delete s.inv[name];
+      }, `Передано ${to.name}: ${label}`, { item: name, d: -n });
+      const tc = charOf(to);
+      const have = tc && gearList(tc, to).find((x) => x.name.toLowerCase() === name.toLowerCase());
+      updateRec(toId, (s) => {
+        s.inv ||= {};
+        if (have && !have.extra) s.inv[have.name] = { b: have.base, q: have.qty + n };
+        else s.inv[have?.name || name] = { b: null, q: (have?.qty || 0) + n, x: 1 };
+      }, `Получено от ${from.name}: ${label}`, { item: name, d: n });
+      ok = true;
+    } else if (kind === "weapon" || kind === "rweapon") {
+      const w = c.weapons.find((x) => x.name === name && !x.auto && !!x.recv === (kind === "rweapon"));
+      if (!w) return;
+      const raw = w.recv ? (from.st.recv?.weapons || []).find((x) => (x.display || x.name) === name)
+        : (b.weapons || []).find((x) => (x.display || x.name) === name);
+      if (!raw) return;
+      const total = w.qty || 1, n = Math.min(q, total);
+      label = `${name}${n > 1 ? " ×" + n : ""}`;
+      const giverStr = c.abil?.str || 0;
+      updateRec(fromId, (s) => {
+        if (w.recv) {
+          const l = [...(s.recv?.weapons || [])]; const i = l.indexOf(l.find((x) => (x.display || x.name) === name));
+          if (n >= total) l.splice(i, 1); else l[i] = { ...l[i], qty: total - n };
+          s.recv = { ...s.recv, weapons: l };
+        } else if (n >= total) s.gone = { ...s.gone, weapon: [...new Set([...(s.gone?.weapon || []), name])] };
+        else s.wqty = { ...s.wqty, [name]: total - n };
+      }, `Передано ${to.name}: ${label}`);
+      const gift = { ...raw, qty: n, recv: 1, from: from.name, ab: w.ability || "str",
+        sd: raw.sd ?? (w.recv ? false : giverStr > 0 && w.dmgBonus >= giverStr), attack: undefined, damageBonus: undefined };
+      updateRec(toId, (s) => { s.recv = { ...s.recv, weapons: [...(s.recv?.weapons || []), gift] }; }, `Получено от ${from.name}: ${label}`);
+      ok = true;
+    } else if (kind === "armor") {
+      const a = c.armor.find((x) => x.name === name);
+      if (!a) return;
+      const raw = a.recv ? (from.st.recv?.armor || []).find((x) => (x.display || x.name) === name)
+        : (b.armor || []).find((x) => (x.display || x.name) === name);
+      if (!raw) return;
+      updateRec(fromId, (s) => {
+        if (a.recv) s.recv = { ...s.recv, armor: (s.recv?.armor || []).filter((x) => (x.display || x.name) !== name) };
+        else s.gone = { ...s.gone, armor: [...new Set([...(s.gone?.armor || []), name])] };
+      }, `Передано ${to.name}: ${name}`);
+      updateRec(toId, (s) => { s.recv = { ...s.recv, armor: [...(s.recv?.armor || []), { ...raw, worn: false, recv: 1, from: from.name }] }; }, `Получено от ${from.name}: ${name}`);
+      ok = true;
+    }
+  });
+  if (!ok) return notify("Не удалось передать: вещь не найдена", "WARNING");
+  ui.give = null;
+  sendRollFor(from, `🎁 ${from.name} передаёт ${to.name}: ${label}`, "SUCCESS");
+}
+
+/** Строка выбора получателя под вещью */
+function giveRow(rec, kind, name, max) {
+  if (!(ui.give && ui.give.rec === rec.id && ui.give.kind === kind && ui.give.name === name)) return "";
+  const others = Object.values(roster).filter((r) => r.id !== rec.id && r.sum).sort(byName);
+  if (!others.length) return `<div class="give-row muted small">В комнате нет других персонажей</div>`;
+  return `<div class="give-row custom">
+    <select id="giveTo">${others.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}${r.ownerName ? ` (${esc(r.ownerName)})` : ""}</option>`).join("")}</select>
+    ${max > 1 ? `<input id="giveQty" type="number" min="1" max="${max}" value="1" class="qty" title="Сколько передать"/>` : ""}
+    <button data-action="give-do" data-rec="${esc(rec.id)}" data-kind="${kind}" data-name="${esc(name)}">Передать</button>
+    <button class="mini" data-action="give-cancel">✕</button></div>`;
+}
+const giveBtn = (rec, kind, name) => canEditConds(rec)
+  ? `<button class="mini" data-give="${kind}|${esc(name)}" data-rec="${esc(rec.id)}" title="Передать другому персонажу">🎁</button>` : "";
+
 function invDelete(id, name) {
   updateRec(id, (s) => { if (s.inv) delete s.inv[name]; }, `Снаряжение: убрано ${name}`);
 }
@@ -2149,7 +2270,9 @@ function renderArmorBlock(c, rec) {
     return `<div class="feat armor-row">
       <div class="title-row"><div>${refBtn(a.baseName, { kind: "item", label: (shield ? "🛡 " : "") + a.name })}
         <span class="muted small">· ${esc(ARMOR_PROF[a.prof] || a.prof || (shield ? "щит" : "доспех"))}${a.worn ? " · надет" : ""}</span></div>
-        ${canEditConds(rec) ? `<button class="mini" data-gone="armor|${esc(a.name)}" data-rec="${esc(rec.id)}" title="Убрать (можно вернуть внизу вкладки)">×</button>` : ""}</div>
+        <span>${giveBtn(rec, "armor", a.name)}${canEditConds(rec) && !a.recv ? `<button class="mini" data-gone="armor|${esc(a.name)}" data-rec="${esc(rec.id)}" title="Убрать (можно вернуть внизу вкладки)">×</button>` : ""}</span></div>
+      ${a.recv ? `<div class="muted small">получено от ${esc(a.from)} — чтобы надеть, обновите доспех в Pathbuilder (КБ считает он)</div>` : ""}
+      ${giveRow(rec, "armor", a.name, 1)}
       <div class="small">${bits.length ? esc(bits.join(" · ")) : `<span class="muted">рун в экспорте нет</span>`}</div>
       <details class="raw"><summary class="muted small">данные экспорта</summary><code>${esc(a.raw)}</code></details>
     </div>`;
@@ -2176,8 +2299,9 @@ function renderWeaponsGear(c, rec) {
   if (!ws.length) return "";
   const can = canEditConds(rec), rid = esc(rec.id);
   return `<div class="card"><div class="wname">Оружие</div>${ws.map((w) => `<div class="feat inv"><span class="lvl">${w.qty || 1}×</span>
-    ${refBtn(w.baseName || w.name, { kind: "item", label: w.name })}<span class="sp"></span>
-    ${can ? `<button class="mini" data-gone="weapon|${esc(w.name)}" data-rec="${rid}" title="Убрать оружие (пропадёт из атак; можно вернуть внизу вкладки)">×</button>` : ""}</div>`).join("")}</div>`;
+    ${refBtn(w.baseName || w.name, { kind: "item", label: w.name })}${w.recv ? ` <span class="pill small" title="Атака и урон пересчитаны по вашим характеристикам и владению">от ${esc(w.from)}</span>` : ""}<span class="sp"></span>
+    ${giveBtn(rec, w.recv ? "rweapon" : "weapon", w.name)}
+    ${can && !w.recv ? `<button class="mini" data-gone="weapon|${esc(w.name)}" data-rec="${rid}" title="Убрать оружие (пропадёт из атак; можно вернуть внизу вкладки)">×</button>` : ""}</div>${giveRow(rec, w.recv ? "rweapon" : "weapon", w.name, w.qty || 1)}`).join("")}</div>`;
 }
 
 /** Убранные вещи — с возможностью вернуть */
@@ -2213,7 +2337,7 @@ function renderGear(c, rec) {
     const changed = it.base !== null && it.qty !== it.base ? ` <span class="muted small">(в билде ${it.base})</span>` : "";
     return `<div class="feat inv ${it.qty ? "" : "dim"}"><span class="lvl">${it.qty}×</span>
       ${refBtn(it.name, { kind: "item" })}${it.invested ? ` <span class="pill small">вложено</span>` : ""}${it.extra ? ` <span class="pill small">добавлено</span>` : ""}${changed}
-      <span class="sp"></span>${ctrls}${del}</div>`;
+      <span class="sp"></span>${ctrls}${it.qty ? giveBtn(rec, "gear", it.name) : ""}${del}</div>${giveRow(rec, "gear", it.name, it.qty)}`;
   };
   const cons = list.filter((it) => isConsumable(it.name));
   const rest = list.filter((it) => !isConsumable(it.name));
@@ -2708,6 +2832,7 @@ function endTurn(id) {
   const rec = roster[id];
   if (!rec) return;
   const lines = [];
+  const flats = []; // чистые проверки DC 15 — тоже d20 для статистики
   updateRec(id, (s) => {
     s.conds ||= {};
     if (s.conds.frightened) {
@@ -2723,6 +2848,7 @@ function endTurn(id) {
         const dmg = r ? r.total : 0;
         if (dmg) applyDamage(s, rec, dmg);
         const flat = rollDie(20);
+        flats.push(flat);
         const ended = flat >= 15;
         lines.push(`${part}: урон ${dmg}${r ? ` (${r.text})` : ""}, проверка 🎲${flat} — ${ended ? "эффект закончился" : "продолжается"}`);
         if (!ended) keep.push(part);
@@ -2735,6 +2861,7 @@ function endTurn(id) {
       if (self) { applyDamage(s, rec, self); lines.push(`гниющая ярость: ${self} урона себе`); }
     }
   }, () => (lines.length ? `Конец хода: ${lines.join("; ")}` : null));
+  if (flats.length) logEvent("roll", `${rec.name}: чистые проверки продолжительного урона — 🎲${flats.join(", 🎲")}`, { label: "Продолжительный урон (DC 15)", ...statD20(rec, flats) }, rec);
   if (lines.length) sendRollFor(rec, `${rec.name}: конец хода — ${lines.join("; ")}`);
 }
 
@@ -2763,6 +2890,7 @@ function recoveryCheck(id) {
       checkDeath(s, rec);
     }
   }, () => `Проверка восстановления: 🎲${d} против КС ${dc} — ${names[deg]}, ${result}`);
+  logEvent("roll", `${rec.name}: проверка восстановления — 🎲${d} против КС ${dc}: ${names[deg]}`, { label: "Проверка восстановления", total: d, ...statD20(rec, [d]) }, rec);
   sendRollFor(rec, `${rec.name}: проверка восстановления — 🎲${d} против КС ${dc}: ${names[deg]} → ${result}`, deg >= 2 ? "SUCCESS" : "ERROR");
 }
 
@@ -2837,7 +2965,8 @@ async function loadHistory(rec, force) {
   ui.hist = { charId: rec.id, loading: true, items: ui.hist?.charId === rec.id ? ui.hist.items : null };
   render();
   try {
-    ui.hist = { charId: rec.id, items: await listEventsCloud(rec.id) };
+    const [items, rolls] = await Promise.all([listEventsCloud(rec.id), listRollsCloud(rec.id).catch(() => null)]);
+    ui.hist = { charId: rec.id, items, rolls };
   } catch (err) {
     ui.hist = { charId: rec.id, error: err.message };
   }
@@ -2856,7 +2985,8 @@ function sessionSummary(items) {
     if (e.kind !== "roll" || !e.data) continue;
     const k = e.session || "?";
     const s = by.get(k) || { n: 0, sum: 0, n20: 0, n1: 0, ds: 0, de: 0 };
-    if (typeof e.data.d20 === "number") { s.n++; s.sum += e.data.d20; if (e.data.d20 === 20) s.n20++; if (e.data.d20 === 1) s.n1++; }
+    const ds = Array.isArray(e.data.d20s) ? e.data.d20s : typeof e.data.d20 === "number" ? [e.data.d20] : [];
+    for (const d of ds) { s.n++; s.sum += d; if (d === 20) s.n20++; if (d === 1) s.n1++; }
     if (e.data.diceExp) { s.ds += e.data.diceSum; s.de += e.data.diceExp; }
     by.set(k, s);
   }
@@ -2893,7 +3023,7 @@ function renderHistory(rec) {
         </div>`).join("")
       : `<p class="muted">Записей нет.</p>`;
   }
-  return `${h.items ? sessionSummary(h.items) : ""}
+  return `${h.items ? sessionSummary(h.rolls || h.items) : ""}
     ${h.items ? renderClear(h.items) : ""}
     <div class="chips">${chips}<button class="mini" data-action="hist-reload" title="Обновить">⟳</button></div>
     ${list}`;
@@ -3134,6 +3264,7 @@ app.addEventListener("click", (ev) => {
   }
   if (d.invD) return invChange(d.rec, d.inv, Number(d.invD), !!d.use);
   if (d.invDel) return invDelete(d.rec, d.invDel);
+  if (d.give) { const i = d.give.indexOf("|"); ui.give = { rec: d.rec, kind: d.give.slice(0, i), name: d.give.slice(i + 1) }; return render(); }
   if (d.gone) { const i = d.gone.indexOf("|"); return goneToggle(d.rec, d.gone.slice(0, i), d.gone.slice(i + 1), !!d.goneBack); }
   if (d.dmg !== undefined) return rollWeaponDamage(Number(d.dmg), !!d.crit);
   if (d.kroll) {
@@ -3246,7 +3377,13 @@ app.addEventListener("click", (ev) => {
       const f = document.getElementById("customFormula").value;
       const r = rollFormula(f);
       if (!r) return notify("Формула вида 2d6+3", "ERROR");
-      return sendRoll(`${activeChar()?.name ?? ctx.playerName}: ${f} — ${r.total} (${r.text})`);
+      // d20 из своей формулы идут в статистику d20, остальные кубы — в «кубы урона/лечения»
+      const d20s = r.parts.filter((p) => p.dice && p.dice.endsWith("d20")).flatMap((p) => p.rolls);
+      const luck = diceLuck({ parts: r.parts.filter((p) => p.dice && !p.dice.endsWith("d20")) });
+      const nat = d20s.length === 1 ? (d20s[0] === 20 ? " — НАТ. 20!" : d20s[0] === 1 ? " — нат. 1" : "") : "";
+      const rec = activeRec();
+      const text = `${activeChar()?.name ?? ctx.playerName}: ${f} — ${r.total} (${r.text})${nat}`;
+      return oneWrite(() => sendRoll(text, nat.includes("20") ? "SUCCESS" : nat ? "ERROR" : "DEFAULT", { label: f, total: r.total, ...statD20(rec, d20s, luck) }));
     }
     case "import-id": return importById(document.getElementById("pbId").value);
     case "hist-reload": return loadHistory(activeRec(), true);
@@ -3383,6 +3520,8 @@ app.addEventListener("click", (ev) => {
     case "report-close": ui.report = null; return render();
     case "report-copy": return copyReport();
     case "inv-add": return invAdd(d.rec);
+    case "give-do": return giveItem(d.rec, d.kind, d.name);
+    case "give-cancel": ui.give = null; return render();
     case "token-conds": return saveSettings({ ...settings, tokenConds: t.checked });
     case "recovery": return recoveryCheck(d.rec);
     case "admin-save": return saveAdminPass();
