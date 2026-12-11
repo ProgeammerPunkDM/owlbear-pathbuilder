@@ -44,7 +44,26 @@ let roster = {}; // id -> запись персонажа в комнате
 let ui = { tab: "main", hidden: false, skillFilter: "", log: [], status: "", busy: false };
 let settings = {}; // { freeArchetype, cloud: { url, key, campaign } }
 let session = { n: 1 };
-let stats = {}; // charId -> удача за текущую сессию
+let stats = {}; // charId -> удача за текущую сессию (сумма счётчиков всех окон)
+// Счётчики удачи: у каждого окна расширения свой ключ в комнате (STATS_PREFIX + charId + "~" + окно),
+// чтобы броски игрока и ГМ за одного персонажа не затирали друг друга. Показываем сумму.
+const PAGE = Math.random().toString(36).slice(2, 8);
+let statShards = {}; // charId -> { окно: счётчик }
+const myStats = {}; // charId -> счётчик этого окна (он главный, в комнату только пишем)
+const emptyStats = () => ({ s: session.n, n: 0, sum: 0, n20: 0, n1: 0, ds: 0, de: 0 });
+function sumStats(charId) {
+  const parts = Object.entries(statShards[charId] || {}).map(([w, v]) => (w === PAGE && myStats[charId] ? myStats[charId] : v));
+  if (myStats[charId] && !statShards[charId]?.[PAGE]) parts.push(myStats[charId]);
+  const cur = parts.filter((v) => v && v.s === session.n);
+  if (!cur.length) return null;
+  const out = emptyStats();
+  for (const v of cur) for (const k of ["n", "sum", "n20", "n1", "ds", "de"]) out[k] += v[k] || 0;
+  return out;
+}
+/** Ключи комнаты со счётчиками удачи этих персонажей — чтобы удалить */
+const statKeys = (ids) => Object.fromEntries(ids.flatMap((id) => [
+  [STATS_PREFIX + id, undefined], ...Object.keys(statShards[id] || {}).filter(Boolean).map((w) => [`${STATS_PREFIX}${id}~${w}`, undefined]),
+  [`${STATS_PREFIX}${id}~${PAGE}`, undefined]]));
 let combat = null; // текущий бой: { id, round, turn, npcs }
 let foreign = null; // окно токена чужого персонажа: { charId, name }
 const computed = new Map();
@@ -139,8 +158,14 @@ function readMeta(meta) {
   settings = meta?.[SETTINGS_KEY] || {};
   session = meta?.[SESSION_KEY] || { n: 1 };
   combat = meta?.[COMBAT_KEY] || null;
+  statShards = {};
+  for (const [k, v] of Object.entries(meta || {})) {
+    if (!k.startsWith(STATS_PREFIX) || !v) continue;
+    const [id, w = ""] = k.slice(STATS_PREFIX.length).split("~"); // "" — старый общий счётчик
+    (statShards[id] ||= {})[w] = v;
+  }
   stats = {};
-  for (const [k, v] of Object.entries(meta || {})) if (k.startsWith(STATS_PREFIX) && v) stats[k.slice(STATS_PREFIX.length)] = v;
+  for (const id of new Set([...Object.keys(statShards), ...Object.keys(myStats)])) { const v = sumStats(id); if (v) stats[id] = v; }
   configure(settings.cloud);
 }
 const localMeta = {}; // вне Owlbear — имитация метаданных комнаты
@@ -222,12 +247,17 @@ function updateRec(id, fn, text, data) {
 
 // ---------- удача за сессию ----------
 function addStats(charId, fn) {
-  const cur = stats[charId];
-  const s = cur && cur.s === session.n ? { ...cur } : { s: session.n, n: 0, sum: 0, n20: 0, n1: 0, ds: 0, de: 0 };
+  const cur = myStats[charId];
+  const s = cur && cur.s === session.n ? { ...cur } : emptyStats();
   fn(s);
-  stats[charId] = s;
-  if (batch) { batch[STATS_PREFIX + charId] = s; return; }
-  setMeta({ [STATS_PREFIX + charId]: s }).catch(() => {});
+  myStats[charId] = s;
+  stats[charId] = sumStats(charId);
+  // заодно убираем из комнаты счётчики прошлых сессий этого персонажа
+  const stale = Object.entries(statShards[charId] || {}).filter(([w, v]) => w !== PAGE && v?.s !== session.n)
+    .map(([w]) => [w ? `${STATS_PREFIX}${charId}~${w}` : STATS_PREFIX + charId, undefined]);
+  const write = { ...Object.fromEntries(stale), [`${STATS_PREFIX}${charId}~${PAGE}`]: s };
+  if (batch) { Object.assign(batch, write); return; }
+  setMeta(write).catch(() => {});
 }
 /** Учесть броски d20 (и кубы урона/лечения) в личной статистике; вернуть поля для истории */
 function statD20(rec, d20s, luck) {
@@ -436,7 +466,8 @@ function migrateLegacy(id) {
 function removeFromRoom(id, dropLocal) {
   delete roster[id];
   if (dropLocal) removeBuild(id);
-  setMeta({ [CHAR_PREFIX + id]: undefined, [STATS_PREFIX + id]: undefined });
+  delete myStats[id];
+  setMeta({ [CHAR_PREFIX + id]: undefined, ...statKeys([id]) });
   render();
 }
 
@@ -557,8 +588,9 @@ function clearHistory() {
         const n = await clearHistoryCloud(adminPass(), { charId: all ? null : rec.id, session: sessionVal, kind });
         // счётчики удачи текущей сессии тоже обнуляем, если чистили её броски
         if ((!kind || kind === "roll") && (!sessionVal || Number(sessionVal) === session.n)) {
-          const ids = all ? Object.keys(stats) : [rec.id];
-          setMeta(Object.fromEntries(ids.map((id) => [STATS_PREFIX + id, undefined])));
+          const ids = all ? [...new Set([...Object.keys(statShards), ...Object.keys(myStats)])] : [rec.id];
+          for (const id of ids) delete myStats[id];
+          setMeta(statKeys(ids));
         }
         notify(`Удалено записей: ${n ?? 0}`, "SUCCESS");
         loadHistory(rec, true);
@@ -2979,7 +3011,7 @@ const fmtTime = (t) => {
   return `${p(d.getDate())}.${p(d.getMonth() + 1)} ${p(d.getHours())}:${p(d.getMinutes())}`;
 };
 
-function sessionSummary(items) {
+function sessionSummary(items, rec) {
   const by = new Map();
   for (const e of items) {
     if (e.kind !== "roll" || !e.data) continue;
@@ -2996,7 +3028,12 @@ function sessionSummary(items) {
     .map(([k, s]) => `<tr><td>№${esc(k)}</td><td>${s.n ? (s.sum / s.n).toFixed(1) : "—"}</td><td>${s.n}</td>
       <td>${s.n20}</td><td>${s.n1}</td><td>${s.de ? Math.round((s.ds / s.de) * 100) + "%" : "—"}</td></tr>`)
     .join("");
-  return `<div class="card"><div class="wname">Удача по сессиям</div>
+  const cur = by.get(String(session.n)), mine = rec && stats[rec.id];
+  const off = cur && rec && (!mine || mine.n !== cur.n || Math.round(mine.ds) !== Math.round(cur.ds));
+  ui.histStats = cur ? { charId: rec?.id, ...cur } : null;
+  const sync = off ? `<div class="muted small">В счётчике на карточке персонажа за эту сессию ${mine?.n || 0} бросков d20, а в истории ${cur.n}.
+      <button class="mini" data-action="stats-sync" data-rec="${esc(rec.id)}">Взять счёт из истории</button></div>` : "";
+  return `<div class="card"><div class="wname">Удача по сессиям</div>${sync}
     <table class="tbl"><tr><th>Сессия</th><th>ср. d20</th><th>бросков</th><th>20</th><th>1</th><th>кубы урона/лечения</th></tr>${rows}</table></div>`;
 }
 
@@ -3023,7 +3060,7 @@ function renderHistory(rec) {
         </div>`).join("")
       : `<p class="muted">Записей нет.</p>`;
   }
-  return `${h.items ? sessionSummary(h.rolls || h.items) : ""}
+  return `${h.items ? sessionSummary(h.rolls || h.items, rec) : ""}
     ${h.items ? renderClear(h.items) : ""}
     <div class="chips">${chips}<button class="mini" data-action="hist-reload" title="Обновить">⟳</button></div>
     ${list}`;
@@ -3522,6 +3559,15 @@ app.addEventListener("click", (ev) => {
     case "inv-add": return invAdd(d.rec);
     case "give-do": return giveItem(d.rec, d.kind, d.name);
     case "give-cancel": ui.give = null; return render();
+    case "stats-sync": {
+      const h = ui.histStats;
+      if (!h || h.charId !== d.rec) return;
+      const v = { s: session.n, n: h.n, sum: h.sum, n20: h.n20, n1: h.n1, ds: h.ds, de: h.de };
+      myStats[d.rec] = v; statShards[d.rec] = {}; stats[d.rec] = v;
+      setMeta({ ...statKeys([d.rec]), [`${STATS_PREFIX}${d.rec}~${PAGE}`]: v }); // одной записью: старые счётчики удалить, этот записать
+      notify("Счётчик удачи сверен с историей", "SUCCESS");
+      return render();
+    }
     case "token-conds": return saveSettings({ ...settings, tokenConds: t.checked });
     case "recovery": return recoveryCheck(d.rec);
     case "admin-save": return saveAdminPass();
