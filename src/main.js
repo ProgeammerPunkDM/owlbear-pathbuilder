@@ -685,6 +685,7 @@ function render() {
     <nav class="tabs">${tabs}</nav>
     <div class="content">${renderAsk()}${body}</div>
     ${renderLog()}${renderRefSheet()}`;
+  restoreDrafts();
   const content = document.querySelector(".content");
   if (content) content.scrollTop = scroll;
   const rb = document.querySelector(".ref-body");
@@ -3114,8 +3115,46 @@ function skillLabel(key) {
 }
 
 let renderTimer = null;
+// Пока палец/мышь нажаты на панели, перерисовку из-за чужих изменений откладываем:
+// иначе кнопка под курсором заменяется новой и нажатие теряется.
+let holding = false, deferred = false, press = 0;
+document.addEventListener("pointerdown", (ev) => { if (app.contains(ev.target)) { holding = true; press++; } }, true);
+const release = () => {
+  if (!holding) return;
+  const my = press; // таймер прошлого нажатия не должен снять защиту с нового
+  setTimeout(() => { if (my !== press) return; holding = false; if (deferred) { deferred = false; renderSoon(); } }, 350);
+};
+window.addEventListener("pointerup", release, true);
+window.addEventListener("pointercancel", release, true);
+
+// Набранное в полях, но ещё не отправленное, переживает перерисовку
+const drafts = new Map(); // ключ поля -> значение
+const fieldKey = (el) => el.id ? "#" + el.id
+  : [...el.attributes].filter((a) => a.name.startsWith("data-")).map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join("") || null;
+function restoreDrafts() {
+  for (const [k, v] of drafts) {
+    const el = app.querySelector(k.startsWith("#") ? "#" + CSS.escape(k.slice(1)) : k);
+    if (!el) { drafts.delete(k); continue; }
+    if (el.value !== v) el.value = v;
+  }
+}
+app.addEventListener("input", (ev) => {
+  const el = ev.target;
+  if (!/INPUT|TEXTAREA|SELECT/.test(el.tagName) || el.type === "checkbox" || el.id === "skillFilter") return;
+  const k = fieldKey(el);
+  if (k) drafts.set(k, el.value);
+}, true);
+// Нажали кнопку — введённое ею использовано, черновики больше не нужны
+// (до обработчиков: они читают значения прямо из полей, а перерисовка после них не должна вернуть старое)
+app.addEventListener("click", (ev) => { if (ev.target.closest("button")) drafts.clear(); }, true);
+app.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { const k = fieldKey(ev.target); if (k) drafts.delete(k); } }, true);
+
+// вне Owlbear — для проверки «чужих» перерисовок
+if (typeof window !== "undefined") window.__renderSoon = () => renderSoon();
+
 /** Перерисовка без потери фокуса в поле ввода */
 function renderSoon() {
+  if (holding) { deferred = true; return; }
   const el = document.activeElement;
   if (el && app.contains(el) && /INPUT|TEXTAREA|SELECT/.test(el.tagName) && el.type !== "checkbox") {
     clearTimeout(renderTimer);
