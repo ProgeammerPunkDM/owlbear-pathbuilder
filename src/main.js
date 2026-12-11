@@ -1180,7 +1180,7 @@ function renderTactics(c, rec) {
     const need = typeof t.a === "number" ? t.a : 0;
     const left = myTurn ? st.act.max - st.act.used : null;
     return `<div class="feat tac-row ${spent ? "dim" : ""}">
-      <span class="act-g">${actionsGlyph(t.a)}</span> ${refBtn(n, { kind: "action", label: t.ru ? `${t.ru} · ${n}` : n, title: "Описание на английском и русском" })}
+      <span class="act-g">${actionsGlyph(t.a)}</span> ${refBtn(n, { kind: "action", label: tacName(n), title: "Описание на английском и русском" })}
       ${t.traits.map((x) => `<span class="trait small">${esc(TAC_TRAIT_RU[x] || TRAIT_RU?.[x] || x)}</span>`).join("")}
       ${t.freq ? `<span class="pill small">${esc(FREQ_RU(t.freq))}${spent ? " · использовано" : ""}</span>` : ""}
       <span class="sp"></span>
@@ -1202,7 +1202,7 @@ function renderTactics(c, rec) {
       const inF = folio.list.includes(t.name), isP = prep.includes(t.name);
       // Нажатие на название — описание; изменения — только отдельными кнопками
       return `<span class="tac-pick">
-        ${refBtn(t.name, { kind: "action", cls: `chip ${inF ? "on" : ""}${isP ? " prepd" : ""}`, label: (t.ru || t.name) + (folio.fromBuild.has(t.name) ? " •" : ""),
+        ${refBtn(t.name, { kind: "action", cls: `chip ${inF ? "on" : ""}${isP ? " prepd" : ""}`, label: tacName(t.name) + (folio.fromBuild.has(t.name) ? " •" : ""),
           title: `${t.ru ? t.ru + " — " : ""}${t.name}. Нажмите, чтобы прочитать описание` })}
         ${inF
           ? `<button class="mini ${isP ? "on" : ""}" data-tac-prep="${rid}|${esc(t.name)}" ${dis} title="${isP ? "Подготовлена — нажмите, чтобы снять" : prep.length >= pmax ? "Подготовить вместо одной из подготовленных" : "Подготовить на сегодня"}">${isP ? "✓" : "+"}</button>
@@ -1213,9 +1213,12 @@ function renderTactics(c, rec) {
   const folioCard = `<div class="card"><div class="title-row"><div class="wname">📖 Фолиант <span class="muted small">${folio.list.length} тактик</span></div>
       <button class="mini" data-action="tac-folio-open" data-rec="${rid}">${open ? "Скрыть" : "Изменить"}</button></div>
     ${open ? `${byTier}<div class="muted small">Нажмите на тактику — откроется описание. + / ✓ — подготовить или снять, ✕ — убрать из фолианта, ＋📖 — добавить в фолиант. • — найдено в билде. Фолиант: 5 тактик на 1 ур., +2 на 7, 15 и 19 ур. Подготовить: 3 / 4 / 5 / 6.</div>`
-      : `<div class="chips">${folio.list.map((n) => `<span class="pill small">${esc(n)}</span>`).join("") || `<span class="muted small">Пусто — нажмите «Изменить».</span>`}</div>`}</div>`;
+      : `<div class="chips">${folio.list.map((n) => `<span class="pill small">${esc(tacName(n))}</span>`).join("") || `<span class="muted small">Пусто — нажмите «Изменить».</span>`}</div>`}</div>`;
   return bannerCard + prepCard + squadCard + folioCard;
 }
+
+/** Название тактики «English / Русский» */
+function tacName(n) { const ru = tacticInfo(n)?.ru; return ru && ru !== n ? `${n} / ${ru}` : n; }
 
 // ---------- знамя на карте: «Установить знамя» (Plant Banner) ----------
 const BANNER_KEY = NS + "/banner";
@@ -3482,7 +3485,7 @@ app.addEventListener("click", (ev) => {
     const prepNow = (rec.st.tac?.prep || []).filter((n) => folio.list.includes(n));
     // Подготовить, когда места кончились: спросить, какую заменить
     if (d.tacPrep && !prepNow.includes(v) && prepNow.length >= prepMax(c)) {
-      const name = (n) => tacticInfo(n)?.ru || n;
+      const name = (n) => tacName(n);
       return askChoice(`Подготовлено максимум (${prepMax(c)}). Вместо какой тактики подготовить «${name(v)}»?`,
         prepNow.map((old) => ({ label: name(old), fn: () => updateRec(rid, (s) => {
           s.tac = { ...s.tac, prep: (s.tac?.prep || []).filter((n) => folio.list.includes(n)).map((n) => (n === old ? v : n)) };
