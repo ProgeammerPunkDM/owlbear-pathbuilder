@@ -245,6 +245,7 @@ export function computeCharacter(b) {
     ac,
     shield: num(b.acTotal?.shieldBonus),
     speed: num(attr.speed) + num(attr.speedBonus),
+    speedBase: num(attr.speed), speedBonus: num(attr.speedBonus),
     perception,
     saves,
     skills,

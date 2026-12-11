@@ -297,3 +297,16 @@ button.ref { background: none; border: none; padding: 0; margin: 0; font: inheri
 .prep-edit input{width:100%}
 .heal-panel{margin:8px 0}
 .heal-panel .chips{margin:4px 0}
+.speed-box{cursor:pointer;font:inherit;color:inherit}
+.speed-box.down .v{color:#f38ba8}
+.speed-box.up .v{color:#a6e3a1}
+.speed-box .small{font-size:11px;opacity:.8}
+.speed-card .sp-row{display:flex;align-items:center;gap:6px;padding:2px 0;border-bottom:1px dashed rgba(127,127,127,.2)}
+.speed-card .sp-row span:first-child{flex:1}
+.speed-card .sp-v{font-weight:600;min-width:44px;text-align:right}
+.speed-card .sp-row.down .sp-v{color:#f38ba8}
+.speed-card .sp-row.up .sp-v{color:#a6e3a1}
+.speed-card .sp-row.total{border-bottom:none;font-weight:600}
+.sp-add{display:flex;gap:4px;margin-top:6px}
+.sp-add input:first-child{flex:1;min-width:0}
+.sp-add input[type=number]{width:64px}

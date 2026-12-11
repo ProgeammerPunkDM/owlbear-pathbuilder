@@ -126,13 +126,14 @@ function wornArmor(c) {
  * Возвращает { total, parts, check: { pen, name, skip, stealthAlways }, bulwark }.
  */
 export function armorEffects(c, st) {
-  const out = { total: 0, parts: [], check: null, bulwark: false };
+  const out = { total: 0, parts: [], items: [], check: null, bulwark: false };
   if (!table || !c) return out;
   const a = wornArmor(c);
   if (a) {
     const met = (c.abil?.str ?? -9) >= a.str;
     const p = Math.min(0, a.speed + (met && a.speed ? 5 : 0));
     if (p) out.total += p;
+    if (a.speed) out.items.push({ t: `Доспех ${a.worn.name}${met ? ` (Сила +${a.str} есть — штраф снижен на 5)` : ` (Сила ниже +${a.str})`}`, v: p });
     if (a.speed) out.parts.push(p ? `−${-p} фт доспех ${a.worn.name}${met ? ` (Сила +${a.str} есть — штраф снижен на 5)` : ` (Сила ниже +${a.str})`}`
       : `доспех ${a.worn.name}: Сила +${a.str} снимает штраф скорости`);
     if (a.check && (!met || a.traits.includes("noisy"))) {
@@ -141,7 +142,7 @@ export function armorEffects(c, st) {
     out.bulwark = a.traits.includes("bulwark");
   }
   const sh = shieldStats(c, st);
-  if (sh?.speed && st?.inHand !== false) { out.total += sh.speed; out.parts.push(`−${-sh.speed} фт щит ${sh.name}`); }
+  if (sh?.speed && st?.inHand !== false) { out.total += sh.speed; out.parts.push(`−${-sh.speed} фт щит ${sh.name}`); out.items.push({ t: `Щит ${sh.name} в руках`, v: sh.speed }); }
   return out;
 }
 export const speedPenalties = armorEffects;

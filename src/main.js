@@ -121,7 +121,68 @@ function goneToggle(id, kind, name, back) {
 const GONE_RU = { gear: "снаряжение", armor: "доспех/щит", weapon: "оружие" };
 
 /** Лист с учётом состояний (все числа уже со штрафами) */
-const sheetOf = (rec) => shieldAdjust(rageAdjust(kinAdjust(gearSpeed(applyConditions(charOf(rec), condsOf(rec)), rec), rec), rec), rec);
+const sheetOf = (rec) => speedFinal(shieldAdjust(rageAdjust(kinAdjust(gearSpeed(applyConditions(charOf(rec), condsOf(rec)), rec), rec), rec), rec), rec);
+
+/** Плитка скорости на листе: итог, сдвиг от базы, нажатие — разбивка */
+function speedBox(c) {
+  const si = c.speedInfo;
+  const diff = si ? c.speed - si.base : 0;
+  const cls = si?.stop.length || diff < 0 ? "down" : diff > 0 ? "up" : "";
+  const sub = si?.stop.length ? "не может двигаться" : si?.prone ? "лежит: ползком 5 фт" : diff ? `база ${si.base}, ${diff > 0 ? "+" : "−"}${Math.abs(diff)}` : "";
+  return `<button class="big speed-box ${cls} ${ui.speedOpen ? "on" : ""}" data-action="speed-open" title="Откуда такая скорость">
+    <div class="v">${c.speed}</div><div class="l">Скорость, фт ▾</div>${sub ? `<div class="small">${esc(sub)}</div>` : ""}</button>`;
+}
+
+function renderSpeed(c, rec) {
+  const si = c.speedInfo;
+  if (!si || !rec) return "";
+  const can = canEditConds(rec);
+  const dis = can ? "" : "disabled";
+  const sign = (v) => (v > 0 ? "+" : "−") + Math.abs(v);
+  const rows = si.parts.map((p) => `<div class="sp-row ${p.v < 0 ? "down" : "up"}"><span>${esc(p.t)}</span>
+      <span class="sp-v">${sign(p.v)}</span>${p.kind.startsWith("fx:") ? `<button class="mini tac-x" data-speed-fx-del="${p.kind.slice(3)}" ${dis} title="Убрать эффект">✕</button>` : ""}</div>`).join("");
+  const flags = [
+    si.stop.length ? `<div class="sp-row down"><span>${esc(si.stop.join(", "))}: передвигаться нельзя</span><span class="sp-v">0</span></div>` : "",
+    si.prone ? `<div class="sp-row down"><span>Лежит ничком: только Ползти на 5 фт (или Встать ◆)</span><span class="sp-v">5</span></div>` : "",
+  ].join("");
+  return `<div class="card speed-card"><div class="wname">🦶 Скорость</div>
+    <div class="sp-row"><span>Базовая (родословная)</span><span class="sp-v">${si.base}</span></div>
+    ${rows}
+    <div class="sp-row total"><span>Итого${si.final === 5 && si.base + si.parts.reduce((a, p) => a + p.v, 0) < 5 ? " (не меньше 5)" : ""}</span><span class="sp-v">${si.final} фт</span></div>
+    ${flags}
+    <div class="custom sp-add"><input id="speedFxName" placeholder="Свой эффект" title="Например: Попутный ветер +10" ${dis}>
+      <input id="speedFxVal" type="number" step="5" placeholder="±фт" ${dis}>
+      <button data-action="speed-fx-add" ${dis}>Добавить</button></div>
+    <div class="muted small">Учитываются: доспех и Сила, щит в руках, Перегружен, ярость, состояния (Обездвижен, Схвачен, Опутан, Парализован, Окаменение, Без сознания, Лежит ничком). Заклинания и прочие эффекты добавляйте строкой выше — они сохраняются до удаления.</div></div>`;
+}
+
+/** Состояния, при которых нельзя передвигаться (действия передвижения недоступны) */
+const STOP_CONDS = ["immobilized", "grabbed", "restrained", "paralyzed", "petrified", "unconscious"];
+/** Итоговая скорость с разбивкой по источникам: база, черты, доспех, щит, нагрузка, ярость, свои эффекты, состояния */
+function speedFinal(c, rec) {
+  if (!c || !rec) return c;
+  const base = charOf(rec);
+  const parts = [];
+  const add = (t, v, kind) => v && parts.push({ t, v, kind });
+  const b0 = base.speedBase ?? base.speed;
+  add("Черты и предметы (Pathbuilder)", base.speedBonus || 0, "build");
+  for (const it of speedPenalties(base, rec.st?.shield).items) add(it.t, it.v, "gear");
+  const cx = expand(condsOf(rec) || {});
+  if (cx.encumbered) add("Перегружен", -10, "cond");
+  if (rec.st?.rage && canRage(base)) {
+    if (/furious footfalls/i.test((base.specials || []).join("|"))) add("Ярость: Яростная поступь", 5, "rage");
+    const inst = instinctOf(base, rec);
+    if (rec.st.rage.opt && INSTINCTS[inst]?.speed) add(`Ярость: ${INSTINCTS[inst].opt || INSTINCTS[inst].ru}`, INSTINCTS[inst].speed, "rage");
+  }
+  (rec.st?.speedFx || []).forEach((f, i) => add(f.n || "Эффект", Number(f.v) || 0, "fx:" + i));
+  let final = Math.max(5, b0 + parts.reduce((a, p) => a + p.v, 0));
+  const stop = STOP_CONDS.filter((k) => cx[k]).map((k) => CONDITIONS[k]?.name || k);
+  const prone = !!cx.prone && !stop.length;
+  const shown = stop.length ? 0 : final;
+  const notes = { ...c.notes };
+  if (stop.length) notes.Скорость = [notes.Скорость, `не может передвигаться: ${stop.join(", ")}`].filter(Boolean).join(", ");
+  return { ...c, speed: shown, notes, speedInfo: { base: b0, parts, final, stop, prone } };
+}
 /** Скорость с учётом штрафов доспеха и щита */
 const ARMOR_SKILLS = ["acrobatics", "athletics", "stealth", "thievery"]; // навыки Силы и Ловкости
 function gearSpeed(c, rec) {
@@ -1064,8 +1125,9 @@ function renderMain(c, e) {
     <div class="row3">
       <div class="big ${e.shield?.raised ? "raised" : ""}" title="${esc(c.notes?.КБ || "")}"><div class="v">${c.ac}${c.shield && !e.shield?.raised ? `<small>+${c.shield}</small>` : ""}</div><div class="l">КБ${e.shield?.raised ? " 🛡" : ""}</div></div>
       ${stat("Восприятие", c.perception.value, null, PROF_NAMES[c.perception.rank])}
-      <div class="big" title="${esc(c.notes?.Скорость || "")}"><div class="v">${c.speed}</div><div class="l">Скорость, фт${c.notes?.Скорость ? " ⓘ" : ""}</div>${c.notes?.Скорость ? `<div class="muted small">${esc(c.notes.Скорость)}</div>` : ""}</div>
+      ${speedBox(c)}
     </div>
+    ${ui.speedOpen ? renderSpeed(c, activeRec()) : ""}
     <div class="row3">${saves}</div>
     ${renderShield(c, activeRec())}
     ${renderMedicine(c, activeRec())}
@@ -3744,6 +3806,11 @@ app.addEventListener("click", (ev) => {
     ui.healT = [...set];
     return render();
   }
+  if (d.speedFxDel !== undefined) {
+    const i = Number(d.speedFxDel);
+    const f = activeRec()?.st?.speedFx?.[i];
+    return updateState((st) => { st.speedFx = (st.speedFx || []).filter((_, k) => k !== i); }, `Скорость: убран эффект «${f?.n || ""}»`);
+  }
   if (d.healA) { ui.healA = Number(d.healA); return render(); }
   if (d.healDo) return castHeal(d.healDo, d.healF, d.healName);
   if (d.focus !== undefined) {
@@ -3814,6 +3881,13 @@ app.addEventListener("click", (ev) => {
     }
     case "end-turn": return endTurn(d.rec);
     case "ref-close": ui.refStack = null; return render();
+    case "speed-open": ui.speedOpen = !ui.speedOpen; return render();
+    case "speed-fx-add": {
+      const n = document.getElementById("speedFxName")?.value.trim();
+      const v = Math.round(Number(document.getElementById("speedFxVal")?.value));
+      if (!v) return notify("Впишите изменение скорости в футах, например 10 или −10", "WARNING");
+      return updateState((st) => { st.speedFx = [...(st.speedFx || []), { n: n || "Эффект", v }]; }, `Скорость: ${n || "эффект"} ${v > 0 ? "+" : ""}${v} фт`);
+    }
     case "prep-edit": {
       const k = `${activeRec()?.id}|${d.ci}`;
       ui.prepEdit = ui.prepEdit === k ? null : k;
