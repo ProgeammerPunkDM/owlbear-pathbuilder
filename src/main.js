@@ -165,7 +165,11 @@ function speedFinal(c, rec) {
   const parts = [];
   const add = (t, v, kind) => v && parts.push({ t, v, kind });
   const b0 = base.speedBase ?? base.speed;
-  add("Черты и предметы (Pathbuilder)", base.speedBonus || 0, "build");
+  // Pathbuilder уже вычел штрафы доспеха и щита из своей прибавки к скорости — убираем их,
+  // оставляя только настоящие бонусы (черты, предметы); штрафы снаряжения мод считает сам ниже
+  const pbGear = speedPenalties(base, { inHand: true }).items.reduce((a, it) => a + it.v, 0);
+  const bonus = (base.speedBonus || 0) - pbGear;
+  if (bonus > 0) add("Черты и предметы (Pathbuilder)", bonus, "build");
   for (const it of speedPenalties(base, rec.st?.shield).items) add(it.t, it.v, "gear");
   const cx = expand(condsOf(rec) || {});
   if (cx.encumbered) add("Перегружен", -10, "cond");
