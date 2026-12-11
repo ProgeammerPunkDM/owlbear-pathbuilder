@@ -87,14 +87,15 @@ function charOf(rec) {
   if (!b) return null;
   const gone = rec.st?.gone || {};
   const recv = rec.st?.recv || {};
-  const key = b.v + JSON.stringify(rec.fa || {}) + JSON.stringify(gone) + JSON.stringify(recv) + JSON.stringify(rec.st?.wqty || {});
+  const key = b.v + (rec.alias || "") + JSON.stringify(rec.fa || {}) + JSON.stringify(gone) + JSON.stringify(recv) + JSON.stringify(rec.st?.wqty || {});
   const hit = computed.get(rec.id);
   if (hit && hit.key === key) return hit.c;
   // Полученные от других персонажей оружие и доспехи — как будто они есть в билде
   const build = (recv.weapons?.length || recv.armor?.length)
     ? { ...b.build, weapons: [...(b.build.weapons || []), ...(recv.weapons || [])], armor: [...(b.build.armor || []), ...(recv.armor || [])] }
     : b.build;
-  const c = withoutGone(computeCharacter(withExtras(build, rec.fa)), gone, rec.st?.wqty);
+  let c = withoutGone(computeCharacter(withExtras(build, rec.fa)), gone, rec.st?.wqty);
+  if (rec.alias) c = { ...c, name: rec.alias }; // имя, заданное в листе, важнее имени из Pathbuilder
   computed.set(rec.id, { key, c });
   return c;
 }
@@ -390,13 +391,13 @@ function addCharacter(raw, pbId, carry, forceId) {
   let id = forceId || (pbId ? "pb" + pbId : carry?.id);
   if (!forceId) {
     // Тот же номер экспорта Pathbuilder, но другой персонаж — заводим нового, а не заменяем
-    if (pbId && roster[id] && roster[id].name !== c.name) id = `pb${pbId}-${Date.now().toString(36)}`;
+    if (pbId && roster[id] && (roster[id].pbName || roster[id].name) !== c.name) id = `pb${pbId}-${Date.now().toString(36)}`;
     if (!id) {
       // Импорт файлом/текстом: персонаж с таким именем уже есть — спрашиваем, обновить или добавить
-      const same = Object.values(roster).find((r) => r.name === c.name && canSee(r));
+      const same = Object.values(roster).find((r) => (r.pbName || r.name) === c.name && canSee(r));
       if (same) {
         return askConfirm(
-          `В комнате уже есть «${c.name}». Обновить его (прогресс и история сохранятся) или добавить ещё одного?`,
+          `В комнате уже есть «${same.name}». Обновить его (прогресс и история сохранятся) или добавить ещё одного?`,
           "Обновить", () => addCharacter(build, null, carry, same.id),
           "Добавить нового", () => addCharacter(build, null, carry, "c" + Date.now())
         );
@@ -412,7 +413,8 @@ function addCharacter(raw, pbId, carry, forceId) {
   const st = prev?.st || carry?.st || { hp: c.hpMax, temp: 0, hero: 1, slotsUsed: {}, focusUsed: 0 };
   const rec = {
     id, v, pbId: pbId || null,
-    name: c.name, level: c.level, className: c.className, ancestry: c.ancestry,
+    name: prev?.alias || c.name, pbName: c.name, ...(prev?.alias ? { alias: prev.alias } : {}),
+    level: c.level, className: c.className, ancestry: c.ancestry,
     owner: prev ? prev.owner : mineByDefault ? ctx.playerId : null,
     ownerName: prev ? prev.ownerName : mineByDefault ? ctx.playerName : "",
     createdBy: prev?.createdBy || ctx.playerId,
@@ -424,7 +426,7 @@ function addCharacter(raw, pbId, carry, forceId) {
   ui.tab = "main";
   ui.status = "";
   saveRec(rec);
-  notify(`Персонаж «${c.name}» ${prev ? "обновлён" : "добавлен в комнату"}`, "SUCCESS");
+  notify(`Персонаж «${rec.name}» ${prev ? "обновлён" : "добавлен в комнату"}`, "SUCCESS");
   if (cloudOn()) {
     saveBuildCloud(rec, build).catch(cloudError);
     addVersionCloud(id, v, build, ctx.playerName).catch(cloudError);
@@ -886,6 +888,36 @@ function renderChars() {
     <p class="muted small">Привязка к токену: выберите персонажа, затем правый клик по токену → «Привязать персонажа PF2».</p>`;
 }
 
+/** Имя в шапке: переключатель персонажей и ✎ переименование (ГМ, владелец, кто добавил) */
+function renderNameEdit(c) {
+  const rec = activeRec();
+  const can = rec && (isGM() || rec.owner === ctx.playerId || rec.createdBy === ctx.playerId);
+  if (ui.rename === rec?.id) {
+    return `<div class="rename"><input id="renameInput" value="${esc(rec.name)}" maxlength="60"/>
+      <button class="mini" data-action="rename-save" title="Сохранить">✓</button>
+      <button class="mini" data-action="rename-cancel" title="Отмена">✕</button>
+      ${rec.alias ? `<button class="mini" data-action="rename-reset" title="Вернуть имя из Pathbuilder: ${esc(rec.pbName || "")}">↺</button>` : ""}</div>`;
+  }
+  return `<div class="name-row">${renderSwitcher(c)}${can ? `<button class="mini name-edit" data-action="rename" title="Переименовать персонажа">✎</button>` : ""}</div>`;
+}
+
+function renameChar(id, name) {
+  const rec = roster[id];
+  if (!rec) return;
+  const pb = rec.pbName || charOf({ ...rec, alias: undefined })?.name || rec.name;
+  const next = String(name || "").trim().slice(0, 60) || pb;
+  ui.rename = null;
+  if (next === rec.name) return render();
+  const old = rec.name;
+  computed.delete(id);
+  updateRec(id, (s, r) => {
+    r.name = next;
+    r.pbName ||= pb;
+    if (next === pb) delete r.alias; else r.alias = next;
+  }, `Переименован: ${old} → ${next}`);
+  notify(`«${old}» теперь «${next}»`, "SUCCESS");
+}
+
 /** Переключатель персонажей в шапке (если их больше одного) */
 function renderSwitcher(c) {
   const list = visible();
@@ -902,7 +934,7 @@ function renderHeader(c, e) {
   <div class="header">
     <div class="title-row">
       <div>
-        ${renderSwitcher(c)}
+        ${renderNameEdit(c)}
         <div class="sub">${esc(c.ancestry)} ${esc(c.className)} ${c.level} ур.</div>
       </div>
       <label class="secret" title="Броски будут видны только ГМ">
@@ -3702,6 +3734,10 @@ app.addEventListener("click", (ev) => {
     case "inv-add": return invAdd(d.rec);
     case "give-do": return giveItem(d.rec, d.kind, d.name);
     case "give-cancel": ui.give = null; return render();
+    case "rename": ui.rename = activeRec()?.id; render(); return document.getElementById("renameInput")?.select();
+    case "rename-cancel": ui.rename = null; return render();
+    case "rename-save": return renameChar(activeRec()?.id, document.getElementById("renameInput")?.value);
+    case "rename-reset": { const r = activeRec(); return renameChar(r?.id, r?.pbName || ""); }
     case "bury-ask": ui.bury = d.rec; ui.tab = "grave"; return render();
     case "bury-cancel": ui.bury = null; return render();
     case "bury-do": return bury(d.rec);
@@ -3768,6 +3804,7 @@ app.addEventListener("keydown", (ev) => {
   if (ev.target.id === "hpDelta") changeHp(ev.shiftKey ? "heal" : "dmg");
   if (ev.target.id === "customFormula") app.querySelector('[data-action="custom"]').click();
   if (ev.target.id === "pbId") importById(ev.target.value);
+  if (ev.target.id === "renameInput") renameChar(activeRec()?.id, ev.target.value);
 });
 
 app.addEventListener("input", (ev) => {
