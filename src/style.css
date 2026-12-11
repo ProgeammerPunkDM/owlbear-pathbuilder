@@ -290,3 +290,10 @@ button.ref { background: none; border: none; padding: 0; margin: 0; font: inheri
 .rename input { font-size: 16px; font-weight: 700; min-width: 0; flex: 1; }
 .tac-x { opacity: .6; } .tac-x:hover { opacity: 1; color: #e07a5f; } .chip.prepd { box-shadow: inset 0 0 0 2px rgba(120,200,140,.7); }
 .tac-pick .mini{white-space:nowrap}
+.pslots{display:flex;flex-direction:column;gap:4px}
+.pslot{display:flex;align-items:center;gap:6px;justify-content:space-between}
+.pslot.used .ref{text-decoration:line-through;opacity:.5}
+.prep-edit{display:flex;flex-direction:column;gap:4px}
+.prep-edit input{width:100%}
+.heal-panel{margin:8px 0}
+.heal-panel .chips{margin:4px 0}

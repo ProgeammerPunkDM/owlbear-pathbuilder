@@ -670,7 +670,7 @@ function render() {
   else if (ui.tab === "skills") body = renderSkills(c);
   else if (ui.tab === "attacks") body = renderSituation(c, rec) + renderAttacks(c, rec);
   else if (ui.tab === "kin") body = renderKin(c, rec);
-  else if (ui.tab === "spells") body = renderSpells(c, rec.st);
+  else if (ui.tab === "spells") body = renderSpells(c, rec.st, rec);
   else if (ui.tab === "feats") body = renderFeats(c, rec);
   else if (ui.tab === "history") body = renderHistory(rec);
   else if (ui.tab === "gear") body = renderGear(c, rec);
@@ -2061,8 +2061,59 @@ function renderRefEntry(e, top, c) {
     ${traits ? `<div class="traits">${traits}</div>` : ""}
     ${rows.length ? `<div class="ref-rows">${rows.join("")}</div>` : ""}
     ${atk || dmg ? `<div class="wrow">${atk}${dmg}</div>` : ""}
+    ${isSpell ? healPanel(e, rank, L, ctx) : ""}
     <div class="ref-text">${renderRich(e.d, ctx)}</div>
     ${e.ru ? `<div class="ref-ru"><div class="ref-ru-h">Перевод${e.rn ? ` · ${esc(e.rn)}` : ""}</div><div class="ref-text">${renderRich(e.ru, { ...ctx, ru: true })}</div></div>` : ""}`;
+}
+
+/** Лечащее заклинание: выбрать союзников и применить лечение сразу к их ОЗ */
+function healPanel(e, rank, L, ctx) {
+  if (!(e.t || []).includes("healing") || !e.dm?.length || !activeRec()) return "";
+  const times = e.hi ? Math.floor((rank - e.l) / e.hi.i) : 0;
+  let f;
+  try { f = evalFormula(heighten(e.dm[0].f, e.hi?.d?.[0], times), L, ctx); } catch { return ""; }
+  const isHeal = /^heal$/i.test(e.n);
+  const a = isHeal ? (ui.healA || 2) : 0;
+  if (isHeal && a === 2) f += `+${8 * rank}`;
+  const people = Object.values(roster).filter((r) => r.sum && canSee(r));
+  const sel = (ui.healT || []).filter((id) => roster[id]);
+  if (!sel.length && !ui.healT) sel.push(activeRec().id);
+  const chips = people.map((r) => {
+    const max = effSummary(r).hpMax;
+    return `<button class="chip ${sel.includes(r.id) ? "on" : ""}" data-heal-t="${esc(r.id)}">${esc(r.name)} <span class="muted small">${r.st.hp}/${max}</span></button>`;
+  }).join("");
+  const acts = isHeal ? `<div class="chips">${[[1, "◆ касание"], [2, `◆◆ 30 фт, +${8 * rank}`], [3, "◆◆◆ взрыв 30 фт, все в нём"]].map(([n, l]) =>
+    `<button class="chip ${a === n ? "on" : ""}" data-heal-a="${n}">${l}</button>`).join("")}</div>` : "";
+  return `<div class="card heal-panel"><div class="wname">💚 Вылечить союзников <span class="muted small">${esc(f)}${rank !== e.l ? ` · ${rank} круг` : ""}</span></div>
+    ${acts}<div class="chips">${chips}</div>
+    <button data-heal-do="${esc(f)}" data-heal-f="${esc(f)}" data-heal-name="${esc(e.n)}" ${sel.length ? "" : "disabled"}>🎲 Бросить и вылечить${sel.length > 1 ? ` (${sel.length})` : ""}</button>
+    <div class="muted small">Один бросок на всех выбранных. Нежить такое лечение ранит: урон ей бросайте кнопкой выше.</div></div>`;
+}
+
+function castHeal(_, f, name) {
+  const rec = activeRec();
+  const ids = (ui.healT || [rec.id]).filter((id) => roster[id]);
+  if (!ids.length) return notify("Выберите, кого лечить", "WARNING");
+  const r = rollFormula(f);
+  if (!r) return notify(`Не понял формулу: ${f}`, "ERROR");
+  const luck = diceLuck(r);
+  const res = [];
+  oneWrite(() => {
+    addStats(rec.id, (s) => { s.ds += luck.sum; s.de += luck.exp; });
+    for (const id of ids) {
+      const t = roster[id];
+      const max = effSummary(t).hpMax;
+      const before = t.st.hp;
+      let after = before;
+      updateRec(id, (s) => { s.hp = Math.min(max, s.hp + r.total); afterHeal(s); after = s.hp; },
+        `${name} от ${rec.name}: лечение ${r.total} (ОЗ ${before} → ${after})`, { kind: "heal", n: r.total });
+      res.push(`${t.name} ${before} → ${after}/${max}`);
+    }
+  });
+  logEvent("roll", `${rec.name}: ${name} — лечение ${r.total}`, { label: name, total: r.total, diceSum: luck.sum, diceExp: luck.exp }, rec);
+  sendRollFor(rec, `💚 ${rec.name}: «${name}» — лечение 🎲 ${f} = ${r.total} (${r.text}) · ${res.join("; ")}`, "SUCCESS");
+  ui.healT = null;
+  render();
 }
 
 function renderRefSheet() {
@@ -2216,9 +2267,65 @@ function rollWeaponDamage(i, crit) {
   rollDamage(w.name, formula, [...w.extra, ...cust.dice, ...prec.map((p) => `${p.f} точный (${p.ru})`)], crit, { post, type: (T.versatile && o.vt) || w.damageType, notes });
 }
 
-function renderSpells(c, e) {
+/** Подготовка заклинателя: что лежит в каждой ячейке круга (своя правка или из Pathbuilder) */
+function prepOf(cs, ci, r, st) {
+  const key = `${ci}:${r.rank}`;
+  const list = st.prepSpells?.[key] || r.prepared || [];
+  const n = Math.max(r.slots || 0, list.length);
+  return { key, n, list: Array.from({ length: n }, (_, i) => list[i] || "") };
+}
+/** Кандидаты для подготовки в ячейку круга: известные заклинания этого и меньших кругов */
+function prepCandidates(cs, rank) {
+  const out = new Set();
+  for (const r of cs.ranks) {
+    if (!r) continue;
+    if (rank === 0 ? r.rank !== 0 : r.rank === 0 || r.rank > rank) continue;
+    for (const n of [...(r.spells || []), ...(r.prepared || [])]) out.add(n);
+  }
+  return [...out].sort();
+}
+const isPrepared = (cs) => /prepared/i.test(cs.type || "") && !cs.innate;
+
+function renderPrepared(c, cs, ci, st, rec) {
+  const can = rec && canEditConds(rec);
+  const dis = can ? "" : "disabled";
+  const editing = ui.prepEdit === `${rec?.id}|${ci}`;
+  return cs.ranks.filter(Boolean).map((r) => {
+    const { key, list } = prepOf(cs, ci, r, st);
+    const cast = st.pcast?.[key] || [];
+    const left = list.filter((n, i) => n && !cast[i]).length;
+    const head = `<div class="rank-h"><b>${r.rank === 0 ? "Чары" : r.rank + " круг"}</b>
+      <span class="muted small">${r.rank === 0 ? "без ограничений" : `осталось ${left} из ${list.length}`}</span></div>`;
+    if (editing) {
+      const dl = `pl-${ci}-${r.rank}`;
+      return `<div class="rank-row">${head}<datalist id="${dl}">${prepCandidates(cs, r.rank).map((n) => `<option value="${esc(n)}">`).join("")}</datalist>
+        <div class="prep-edit">${list.map((n, i) => `<input list="${dl}" data-pprep="${key}|${i}" value="${esc(n)}" placeholder="пустая ячейка" ${dis}>`).join("")}</div></div>`;
+    }
+    const rows = list.map((n, i) => {
+      if (r.rank === 0) return n ? refBtn(n, { kind: "spell", dc: cs.dc, atk: cs.attack }) : "";
+      const used = !!cast[i];
+      return `<div class="pslot ${used ? "used" : ""}">${n ? refBtn(n, { kind: "spell", rank: r.rank, dc: cs.dc, atk: cs.attack }) : `<span class="muted small">— пусто —</span>`}
+        ${n ? `<button class="mini ${used ? "" : "on"}" data-pcast="${key}|${i}" ${dis} title="${used ? "Вернуть: заклинание снова готово" : "Сотворить: ячейка тратится"}">${used ? "↺" : "✦ Сотворить"}</button>` : ""}</div>`;
+    }).join("");
+    return `<div class="rank-row">${head}<div class="${r.rank === 0 ? "spells" : "pslots"}">${rows || `<span class="muted small">Ничего не подготовлено</span>`}</div></div>`;
+  }).join("");
+}
+
+function renderSpells(c, e, rec) {
   const out = [];
   c.casters.forEach((cs, ci) => {
+    if (isPrepared(cs)) {
+      const editing = ui.prepEdit === `${rec?.id}|${ci}`;
+      out.push(`<div class="card">
+        <div class="title-row"><div class="wname">${esc(cs.name)} <span class="muted small">${esc(cs.tradition || "")} · подготовка</span></div>
+          ${rec && canEditConds(rec) ? `<button class="mini ${editing ? "on" : ""}" data-action="prep-edit" data-ci="${ci}">${editing ? "Готово" : "✎ Подготовить"}</button>` : ""}</div>
+        <div class="wrow">
+          <button data-roll="${esc(cs.name)}: атака заклинанием" data-mod="${cs.attack}">Атака ${fmtMod(cs.attack)}</button>
+          <span class="pill">КС ${cs.dc}</span>
+        </div>${editing ? `<div class="muted small">Впишите или выберите заклинание для каждой ячейки. Можно класть заклинание меньшего круга в ячейку побольше: оно будет усилено. Подготовка сохраняется до следующей правки.</div>` : ""}
+        ${renderPrepared(c, cs, ci, e, rec)}</div>`);
+      return;
+    }
     const ranks = cs.ranks
       .map((r) => {
         const list = r.prepared?.length ? r.prepared : r.spells;
@@ -3613,6 +3720,32 @@ app.addEventListener("click", (ev) => {
       s.slotsUsed[d.slot] = n < used ? n : n + 1;
     }, (s) => `Ячейки ${rank} круга (${caster?.name || "заклинатель"}): потрачено ${s.slotsUsed[d.slot]}/${total}`);
   }
+  if (d.pcast) {
+    const [key, i] = d.pcast.split("|");
+    const [ci, rank] = key.split(":").map(Number);
+    const c = activeChar(), rec = activeRec();
+    const cs = c.casters[ci];
+    const r = cs?.ranks.find((x) => x && x.rank === rank);
+    if (!r) return;
+    const name = prepOf(cs, ci, r, rec.st).list[Number(i)];
+    const was = !!rec.st.pcast?.[key]?.[i];
+    updateState((s) => {
+      s.pcast ||= {};
+      const a = [...(s.pcast[key] || [])];
+      a[i] = !was;
+      s.pcast[key] = a;
+    }, was ? `«${name}» снова подготовлено (${rank} круг)` : `Сотворено «${name}» (${rank} круг)`);
+    if (!was) sendRollFor(rec, `✨ ${rec.name} сотворяет «${name}» из ячейки ${rank} круга (КС ${cs.dc}, атака ${fmtMod(cs.attack)})`);
+    return;
+  }
+  if (d.healT) {
+    const set = new Set(ui.healT || [activeRec()?.id]);
+    if (set.has(d.healT)) set.delete(d.healT); else set.add(d.healT);
+    ui.healT = [...set];
+    return render();
+  }
+  if (d.healA) { ui.healA = Number(d.healA); return render(); }
+  if (d.healDo) return castHeal(d.healDo, d.healF, d.healName);
   if (d.focus !== undefined) {
     const max = activeChar().focusPoints;
     const k = Number(d.focus);
@@ -3644,7 +3777,7 @@ app.addEventListener("click", (ev) => {
         s.conds ||= {};
         delete s.conds.fatigued;
         for (const k of ["doomed", "drained"]) { if (s.conds[k] > 1) s.conds[k] -= 1; else delete s.conds[k]; }
-        s.hp = effSummary(r).hpMax; s.temp = 0; s.slotsUsed = {}; s.focusUsed = 0; delete s.bmImm; delete s.tacUsed;
+        s.hp = effSummary(r).hpMax; s.temp = 0; s.slotsUsed = {}; s.pcast = {}; s.focusUsed = 0; delete s.bmImm; delete s.tacUsed;
       }, "Длительный отдых: ОЗ, ячейки и фокус восстановлены; Утомление снято, Обречён и Истощение −1");
       return notify("Длительный отдых: ОЗ, ячейки и фокус восстановлены", "SUCCESS");
     case "refocus":
@@ -3681,6 +3814,11 @@ app.addEventListener("click", (ev) => {
     }
     case "end-turn": return endTurn(d.rec);
     case "ref-close": ui.refStack = null; return render();
+    case "prep-edit": {
+      const k = `${activeRec()?.id}|${d.ci}`;
+      ui.prepEdit = ui.prepEdit === k ? null : k;
+      return render();
+    }
     case "ref-back": ui.refStack = ui.refStack.slice(0, -1); ui.refScrollTop = true; return render();
     case "kin-aura": {
       const rec = roster[d.rec];
@@ -3902,6 +4040,20 @@ app.addEventListener("change", async (ev) => {
     return;
   }
   if (t.dataset.init) return setInit(t.dataset.init, t.value);
+  if (t.dataset.pprep) {
+    const [key, i] = t.dataset.pprep.split("|");
+    const [ci, rank] = key.split(":").map(Number);
+    const cs = activeChar().casters[ci];
+    const r = cs?.ranks.find((x) => x && x.rank === rank);
+    if (!r) return;
+    const name = t.value.trim();
+    return updateState((s) => {
+      const list = prepOf(cs, ci, r, s).list;
+      list[Number(i)] = name;
+      s.prepSpells = { ...s.prepSpells, [key]: list };
+      if (s.pcast?.[key]) { const a = [...s.pcast[key]]; a[Number(i)] = false; s.pcast = { ...s.pcast, [key]: a }; }
+    }, `Подготовка, ${rank ? rank + " круг" : "чары"}: ${name || "ячейка очищена"}`);
+  }
   if (t.dataset.medTarget) { ui.medTarget = { ...ui.medTarget, [t.dataset.medTarget]: t.value }; return render(); }
   if (t.dataset.initSkill) { ui.initSkill = { ...ui.initSkill, [t.dataset.initSkill]: t.value }; return; }
   if (t.dataset.faFeat) {
