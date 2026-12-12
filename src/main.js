@@ -1981,7 +1981,7 @@ function juncButtons(rec, c, k, els) {
   return `<div class="row-actions"><button class="mini" data-action="kin-wood-temp" data-rec="${esc(rec.id)}" title="Узел импульса дерева">🌿 Временные ОЗ ${c.level}</button></div>`;
 }
 
-function renderImpulseText(d, imp, c, k) {
+function renderImpulseText(d, imp, c, k, ru) {
   return d.split(/(\{\{[DCT]:[^}]*\}\})/).map((part) => {
     const m = /^\{\{([DCT]):([^}]*)\}\}$/.exec(part);
     if (!m) return esc(part).replace(/\n/g, "<br>");
@@ -1998,12 +1998,14 @@ function renderImpulseText(d, imp, c, k) {
     }
     if (kind === "C") {
       const [save, basic, dc] = body.split(":");
+      if (save === "impulse") return `<b>атака импульсом ${fmtMod(k.atk)}</b>`;
+      if (!SAVE_RU[save]) return `<b>${save === "flat" ? "чистая проверка" : `проверка: ${esc(skillLabel(save))}`}${dc ? ` (КС ${esc(dc)})` : ""}</b>`;
       const isBasic = basic === "basic";
       const fixed = isBasic ? dc : basic;
       return `<b>${isBasic ? "базовый " : ""}спасбросок ${SAVE_RU[save] || esc(save)} (КС ${esc(fixed || k.dc)})</b>`;
     }
     const [shape, dist] = body.split(":");
-    return `<b>${esc(dist)}-foot ${esc(shape)}</b>`;
+    return ru ? `<b>${esc(SHAPE_RU[shape] || shape)} ${esc(dist)} фт.</b>` : `<b>${esc(dist)}-foot ${esc(shape)}</b>`;
   }).join("");
 }
 
@@ -2023,15 +2025,18 @@ function renderImpulse(imp, c, rec, k) {
     : [];
   // Кратко, пока описание свёрнуто: все броски урона и спасброски из текста
   const quick = (imp.d.match(/\{\{[DC]:[^}]*\}\}/g) || []).map((t) => renderImpulseText(t, imp, c, k)).join(" ");
+  const lang = localStorage.getItem("pf2-imp-lang") || "ru";
+  const useRu = lang === "ru" && !!imp.ru;
   return `<div class="card impulse">
-    <div class="title-row"><div>${refBtn(imp.name, { kind: "feat", dc: k.dc, atk: k.atk, html: `<b>${esc(imp.name)}</b>` })}
+    <div class="title-row"><div>${refBtn(imp.name, { kind: "feat", dc: k.dc, atk: k.atk, html: `<b>${esc(imp.name)}</b>${imp.rn ? ` / ${esc(imp.rn)}` : ""}` })}
       <span class="act-g">${actionsGlyph(imp.a)}</span></div><span class="muted small">${esc(els)} · ${imp.l} ур.</span></div>
     <div class="traits">${traits}</div>
     ${attack}
     ${open ? "" : quick ? `<div class="imp-quick">${quick}</div>` : ""}
-    <div class="imp-text ${open ? "open" : ""}">${renderImpulseText(imp.d, imp, c, k)}</div>
+    <div class="imp-text ${open ? "open" : ""}">${renderImpulseText(useRu ? imp.ru : imp.d, imp, c, k, useRu).replace(/\{\{R:([^}|]+)(?:\|([^}]*))?\}\}/g, (_, n, l) => esc(l || n))}</div>
     ${jn.length ? `<div class="muted small">${esc(jn.join("; "))}</div>${juncButtons(rec, c, k, imp.e)}` : ""}
-    <div class="row-actions"><button class="mini" data-kin-open="${esc(imp.name)}">${open ? "Свернуть" : "Подробнее"}</button>${over}</div>
+    <div class="row-actions"><button class="mini" data-kin-open="${esc(imp.name)}">${open ? "Свернуть" : "Подробнее"}</button>
+      ${imp.ru ? `<button class="mini" data-action="imp-lang" title="Язык описаний импульсов">${useRu ? "EN" : "RU"}</button>` : ""}${over}</div>
   </div>`;
 }
 
@@ -2075,6 +2080,7 @@ function renderRich(d, ctx) {
     }
     if (kind === "C") {
       const [what, basic, dc] = body.split(":");
+      if (what === "impulse") return `<b>атака импульсом${ctx.atk !== undefined && ctx.atk !== "" ? " " + fmtMod(Number(ctx.atk)) : ""}</b>`;
       const isSave = SAVE_RU[what];
       const dcv = dc || ctx.dc;
       const name = isSave ? `${basic === "basic" ? "базовый " : ""}спасбросок ${SAVE_RU[what]}`
@@ -2094,7 +2100,7 @@ function renderRefEntry(e, top, c) {
   const L = c?.level || 1;
   const isSpell = e.k === "spell";
   const rank = isSpell ? (top.rank || (e.ct || e.fo ? Math.max(e.l || 1, Math.ceil(L / 2)) : e.l)) : undefined;
-  const ctx = { name: e.n, level: L, rank, itemLevel: e.l, abil: c?.abil, dc: top.dc || (isSpell ? "" : c?.classDC) };
+  const ctx = { name: e.n, level: L, rank, itemLevel: e.l, abil: c?.abil, dc: top.dc || (isSpell ? "" : c?.classDC), atk: top.atk };
   const kind = isSpell ? (e.ct ? "Чары" : e.fo ? "Фокусное заклинание" : "Заклинание") : KIND_RU[e.k] || e.k;
   const lvl = e.l == null ? "" : isSpell && !e.ct ? `${e.l} круг` : `${e.l} ур.`;
   const traits = (e.t || []).map((t) => `<span class="trait">${esc(TRAIT_RU[t] || TRAITS[t]?.ru || t)}</span>`).join("");
@@ -3885,6 +3891,7 @@ app.addEventListener("click", (ev) => {
     }
     case "end-turn": return endTurn(d.rec);
     case "ref-close": ui.refStack = null; return render();
+    case "imp-lang": localStorage.setItem("pf2-imp-lang", (localStorage.getItem("pf2-imp-lang") || "ru") === "ru" ? "en" : "ru"); return render();
     case "speed-open": ui.speedOpen = !ui.speedOpen; return render();
     case "speed-fx-add": {
       const n = document.getElementById("speedFxName")?.value.trim();

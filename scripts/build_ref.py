@@ -160,7 +160,7 @@ for pack, kind in PACKS.items():
         key = kind + "/" + norm(d["name"])
         if key in RU:
             e["rn"] = RU[key].get("n"); e["ru"] = RU[key].get("d")
-        elif (s.get("publication") or {}).get("title") in PC and e["d"]:
+        elif e["d"] and ((s.get("publication") or {}).get("title") in PC or {"kineticist", "impulse"} & set(tr.get("value") or [])):
             todo.append({"key": key, "pack": pack, "n": d["name"], "l": e.get("l"), "d": e["d"]})
         entries[shard(d["name"])].append(e)
         count += 1
@@ -195,5 +195,13 @@ json.dump(HEAL, open(os.path.join(OUT, "heal.json"), "w"), ensure_ascii=False, s
 json.dump({**SHIELDS, "__armor": ARMOR_SPEED}, open(os.path.join(OUT, "shields.json"), "w"), ensure_ascii=False, separators=(",", ":"))
 json.dump({"v": 1, "count": count}, open(os.path.join(OUT, "index.json"), "w"))
 json.dump(todo, open(os.path.join(os.path.dirname(__file__), "ru_todo.json"), "w"), ensure_ascii=False, indent=0)
+# Перевод импульсов кинетика для вкладки «Импульсы» (src/impulses.json хранит свои данные)
+_ip = os.path.join(os.path.dirname(__file__), "..", "src", "impulses.json")
+if os.path.exists(_ip):
+    _imp = json.load(open(_ip))
+    for _n, _v in _imp.items():
+        _r = RU.get("feat/" + norm(_n)) or RU.get("action/" + norm(_n))
+        if _r: _v["rn"], _v["ru"] = _r.get("n"), _r.get("d")
+    json.dump(_imp, open(_ip, "w"), ensure_ascii=False, separators=(",", ":"))
 print(f"перевод: {len(RU)} готово, {len(todo)} осталось")
 print(f"{count} записей, {len(entries)} файлов, {total / 1e6:.1f} МБ")
