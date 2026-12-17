@@ -68,7 +68,7 @@ export function shieldStats(c, st) {
   const row = find(name);
   const cfg = st?.cfg || {};
   if (!row && !Object.keys(cfg).length) return null;
-  let [n, ac, h, hp, bt] = row || [name || "Щит", c.shield || 2, 0, 0, 0];
+  let [n, ac, h, hp, bt, sp = 0] = row || [name || "Щит", c.shield || 2, 0, 0, 0, 0];
   // У щитов нет руны мощи — число в «pot» у щита считаем степенью руны укрепления
   const GRADES = Object.keys(REINFORCING);
   const potShield = (c.armor || []).find((a) => a.pot > 0 && a.pot <= 6 && (a.prof === "shield" || find(a.baseName)));
@@ -86,6 +86,7 @@ export function shieldStats(c, st) {
   return {
     name: n, ac, h, hp, bt, cur, rune: g ? `руна укрепления (${RU_GRADE[g]})` : "",
     broken: hp > 0 && cur <= bt, destroyed: hp > 0 && cur === 0,
+    speed: sp || 0, // штраф к скорости (башенный −5, крепостной −10)
     cover: /tower shield/i.test(n), // Укрыться за поднятым башенным щитом: +4
     edited: !!Object.keys(cfg).length, runeGrade: g, runeAuto: auto, runeManual: !!st?.rune,
   };
@@ -106,3 +107,42 @@ export function blockSplit(sh, dmg) {
 
 export const hasShieldBlock = (c) =>
   [...(c.specials || []), ...(c.feats || []).map((f) => f.name)].some((n) => /^shield block$/i.test(String(n).trim()));
+
+/** Надетый доспех из билда и его строка в справочнике: [скорость, Сила, проверки, признаки] */
+function wornArmor(c) {
+  const armorT = table?.__armor || {};
+  const worn = (c.armor || []).find((a) => a.worn && a.prof !== "shield" && !find(a.baseName));
+  if (!worn) return null;
+  const base = String(worn.baseName).replace(/^\+\d+\s*/, "");
+  const row = armorT[normName(base)] || armorT[normName(base.replace(/\s*\([^)]*\)\s*/g, " "))];
+  return row ? { worn, speed: row[0], str: row[1], check: row[2], traits: row[3] || [] } : null;
+}
+
+/**
+ * Штрафы от доспеха и щита (Pathbuilder их не экспортирует).
+ * Скорость: штраф доспеха меньше на 5 фт, если Сила не ниже требования; щит — пока в руках.
+ * Проверки: штраф доспеха к навыкам Силы и Ловкости, если Сила ниже требования;
+ * «гибкий» — не к Акробатике и Атлетике; «шумный» — к Скрытности всегда.
+ * Возвращает { total, parts, check: { pen, name, skip, stealthAlways }, bulwark }.
+ */
+export function armorEffects(c, st) {
+  const out = { total: 0, parts: [], items: [], check: null, bulwark: false };
+  if (!table || !c) return out;
+  const a = wornArmor(c);
+  if (a) {
+    const met = (c.abil?.str ?? -9) >= a.str;
+    const p = Math.min(0, a.speed + (met && a.speed ? 5 : 0));
+    if (p) out.total += p;
+    if (a.speed) out.items.push({ t: `Доспех ${a.worn.name}${met ? ` (Сила +${a.str} есть — штраф снижен на 5)` : ` (Сила ниже +${a.str})`}`, v: p });
+    if (a.speed) out.parts.push(p ? `−${-p} фт доспех ${a.worn.name}${met ? ` (Сила +${a.str} есть — штраф снижен на 5)` : ` (Сила ниже +${a.str})`}`
+      : `доспех ${a.worn.name}: Сила +${a.str} снимает штраф скорости`);
+    if (a.check && (!met || a.traits.includes("noisy"))) {
+      out.check = { pen: a.check, name: a.worn.name, onlyStealth: met, skip: a.traits.includes("flexible") ? ["acrobatics", "athletics"] : [] };
+    }
+    out.bulwark = a.traits.includes("bulwark");
+  }
+  const sh = shieldStats(c, st);
+  if (sh?.speed && st?.inHand !== false) { out.total += sh.speed; out.parts.push(`−${-sh.speed} фт щит ${sh.name}`); out.items.push({ t: `Щит ${sh.name} в руках`, v: sh.speed }); }
+  return out;
+}
+export const speedPenalties = armorEffects;

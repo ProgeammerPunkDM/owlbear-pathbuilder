@@ -266,6 +266,50 @@ button.ref { background: none; border: none; padding: 0; margin: 0; font: inheri
 .card.rage.min { padding-top: 6px; padding-bottom: 6px; }
 .card.rage .rage-btns { display: flex; gap: 6px; align-items: center; }
 
+/* Командир */
+.tac-row { flex-wrap: wrap; gap: 4px; }
+.tac-pick { display: inline-flex; gap: 2px; align-items: center; }
+.tac-banner { border-left: 3px solid #c9a227; }
+.tac-desc { flex-basis: 100%; margin: 4px 0 8px 26px; font-size: 12.5px; opacity: .9; }
+.tac-lang { float: right; display: inline-flex; gap: 4px; }
+.pen { color: #e07a5f; font-weight: 600; }
+.give-row { margin: 2px 0 8px 26px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.luck-card .tbl td, .luck-card .tbl th { padding: 2px 6px; text-align: right; } .luck-card .tbl td:first-child { text-align: left; } .luck-card .tot td { border-top: 1px solid rgba(255,255,255,.2); }
+.dead-card { border-left: 3px solid #8b1e1e; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.bury-form input, .bury-form textarea, .tomb textarea { width: 100%; box-sizing: border-box; margin: 2px 0 6px; }
+.tomb { text-align: center; border-radius: 40px 40px 8px 8px; padding-top: 14px; background: linear-gradient(180deg, rgba(160,160,175,.18), rgba(120,120,135,.08)); }
+.tomb-cross { font-size: 20px; opacity: .6; }
+.tomb-name { font-size: 17px; font-weight: 700; letter-spacing: .03em; }
+.tomb-cause { margin-top: 4px; font-size: 13px; }
+.tomb-epi { margin: 6px 0; font-style: italic; opacity: .85; }
+.tomb-tools { justify-content: center; }
+.name-row { display: flex; align-items: center; gap: 6px; }
+.name-edit { opacity: .55; }
+.name-edit:hover { opacity: 1; }
+.rename { display: flex; gap: 4px; align-items: center; }
+.rename input { font-size: 16px; font-weight: 700; min-width: 0; flex: 1; }
+.tac-x { opacity: .6; } .tac-x:hover { opacity: 1; color: #e07a5f; } .chip.prepd { box-shadow: inset 0 0 0 2px rgba(120,200,140,.7); }
+.tac-pick .mini{white-space:nowrap}
+.pslots{display:flex;flex-direction:column;gap:4px}
+.pslot{display:flex;align-items:center;gap:6px;justify-content:space-between}
+.pslot.used .ref{text-decoration:line-through;opacity:.5}
+.prep-edit{display:flex;flex-direction:column;gap:4px}
+.prep-edit input{width:100%}
+.heal-panel{margin:8px 0}
+.heal-panel .chips{margin:4px 0}
+.speed-box{cursor:pointer;font:inherit;color:inherit}
+.speed-box.down .v{color:#f38ba8}
+.speed-box.up .v{color:#a6e3a1}
+.speed-box .small{font-size:11px;opacity:.8}
+.speed-card .sp-row{display:flex;align-items:center;gap:6px;padding:2px 0;border-bottom:1px dashed rgba(127,127,127,.2)}
+.speed-card .sp-row span:first-child{flex:1}
+.speed-card .sp-v{font-weight:600;min-width:44px;text-align:right}
+.speed-card .sp-row.down .sp-v{color:#f38ba8}
+.speed-card .sp-row.up .sp-v{color:#a6e3a1}
+.speed-card .sp-row.total{border-bottom:none;font-weight:600}
+.sp-add{display:flex;gap:4px;margin-top:6px}
+.sp-add input:first-child{flex:1;min-width:0}
+.sp-add input[type=number]{width:64px}
 /* ---------- Фракции ---------- */
 .fx-card { border-left: 3px solid var(--c); }
 .fx-name { background: transparent; border: 0; padding: 0; font-weight: 700; text-align: left; flex: 1; }

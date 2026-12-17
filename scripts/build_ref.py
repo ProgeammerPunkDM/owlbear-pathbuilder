@@ -89,8 +89,10 @@ for f in sorted(glob.glob(os.path.join(os.path.dirname(__file__), "ru", "*.json"
 PC = ("Pathfinder Player Core", "Pathfinder Player Core 2")
 todo = []
 entries = collections.defaultdict(list)
+TACTICS = {}  # тактики командира: название → [действия, уровень доступа, частота, признаки]
 BULK = {}  # вес предметов: название → вес (0.1 = L)
 HEAL = {}  # лечащие расходники: название → формула
+ARMOR_SPEED = {}  # доспехи: норм. название → [штраф скорости, требование Силы (мод.), штраф проверок, признаки]
 SHIELDS = {}  # щиты: [название, бонус КБ, твёрдость, ОЗ, порог поломки]
 count = 0
 for pack, kind in PACKS.items():
@@ -132,12 +134,21 @@ for pack, kind in PACKS.items():
                 e["hi"] = {"i": h.get("interval", 1), "d": list(h["damage"].values())}
             if "cantrip" in tr.get("value", []): e["ct"] = 1
             if "focus" in tr.get("value", []): e["fo"] = 1
+        if kind == "action" and "tactic" in (tr.get("value") or []):
+            tags = (tr.get("otherTags") or [])
+            tier = next((t.replace("commander-", "").replace("-tactic", "") for t in tags if t.startswith("commander-")), "offensive")
+            fq = s.get("frequency") or {}
+            TACTICS[d["name"]] = [(s.get("actions") or {}).get("value") or (s.get("actionType") or {}).get("value"), tier,
+                                  f'{fq.get("max", 1)}/{fq.get("per")}' if fq.get("per") else "", [t for t in tr["value"] if t not in ("commander", "tactic")]]
         dmg = s.get("damage") if isinstance(s.get("damage"), dict) else None
         if kind == "item" and d.get("type") == "consumable" and dmg and dmg.get("kind") == "healing" and dmg.get("formula"):
             HEAL[norm(d["name"])] = [d["name"], dmg["formula"]]
         if kind == "item" and d.get("type") == "shield" and s.get("hp", {}).get("max"):
             hp = s["hp"]["max"]
-            SHIELDS[norm(d["name"])] = [d["name"], s.get("acBonus", 0), s.get("hardness", 0), hp, hp // 2]
+            SHIELDS[norm(d["name"])] = [d["name"], s.get("acBonus", 0), s.get("hardness", 0), hp, hp // 2, s.get("speedPenalty") or 0]
+        if kind == "item" and d.get("type") == "armor" and (s.get("speedPenalty") or s.get("checkPenalty")):
+            _tr = [t for t in (s.get("traits") or {}).get("value", []) if t in ("flexible", "noisy", "bulwark")]
+            ARMOR_SPEED[norm(d["name"])] = [s.get("speedPenalty") or 0, s.get("strength") or 0, s.get("checkPenalty") or 0, _tr]
         if kind == "item":
             pr = (s.get("price") or {}).get("value") or {}
             if pr: e["pr"] = " ".join(f"{v} {k}" for k, v in pr.items() if v)
@@ -149,7 +160,7 @@ for pack, kind in PACKS.items():
         key = kind + "/" + norm(d["name"])
         if key in RU:
             e["rn"] = RU[key].get("n"); e["ru"] = RU[key].get("d")
-        elif (s.get("publication") or {}).get("title") in PC and e["d"]:
+        elif e["d"] and ((s.get("publication") or {}).get("title") in PC or {"kineticist", "impulse"} & set(tr.get("value") or [])):
             todo.append({"key": key, "pack": pack, "n": d["name"], "l": e.get("l"), "d": e["d"]})
         entries[shard(d["name"])].append(e)
         count += 1
@@ -175,10 +186,22 @@ for key, list_ in entries.items():
     txt = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     total += len(txt)
     open(os.path.join(OUT, key + ".json"), "w").write(txt)
+for _n, _v in TACTICS.items():  # + русское название, описание EN, описание RU (для показа прямо во вкладке)
+    _e = next((x for x in entries[shard(_n)] if x["k"] == "action" and norm(x["n"]) == norm(_n)), {})
+    _v += [(RU.get("action/" + norm(_n)) or {}).get("n", ""), _e.get("d", ""), _e.get("ru", "")]
+json.dump(TACTICS, open(os.path.join(OUT, "tactics.json"), "w"), ensure_ascii=False, separators=(",", ":"))
 json.dump(BULK, open(os.path.join(OUT, "bulk.json"), "w"), separators=(",", ":"))
 json.dump(HEAL, open(os.path.join(OUT, "heal.json"), "w"), ensure_ascii=False, separators=(",", ":"))
-json.dump(SHIELDS, open(os.path.join(OUT, "shields.json"), "w"), ensure_ascii=False, separators=(",", ":"))
+json.dump({**SHIELDS, "__armor": ARMOR_SPEED}, open(os.path.join(OUT, "shields.json"), "w"), ensure_ascii=False, separators=(",", ":"))
 json.dump({"v": 1, "count": count}, open(os.path.join(OUT, "index.json"), "w"))
 json.dump(todo, open(os.path.join(os.path.dirname(__file__), "ru_todo.json"), "w"), ensure_ascii=False, indent=0)
+# Перевод импульсов кинетика для вкладки «Импульсы» (src/impulses.json хранит свои данные)
+_ip = os.path.join(os.path.dirname(__file__), "..", "src", "impulses.json")
+if os.path.exists(_ip):
+    _imp = json.load(open(_ip))
+    for _n, _v in _imp.items():
+        _r = RU.get("feat/" + norm(_n)) or RU.get("action/" + norm(_n))
+        if _r: _v["rn"], _v["ru"] = _r.get("n"), _r.get("d")
+    json.dump(_imp, open(_ip, "w"), ensure_ascii=False, separators=(",", ":"))
 print(f"перевод: {len(RU)} готово, {len(todo)} осталось")
 print(f"{count} записей, {len(entries)} файлов, {total / 1e6:.1f} МБ")
