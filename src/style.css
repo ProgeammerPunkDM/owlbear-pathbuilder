@@ -265,3 +265,43 @@ button.ref { background: none; border: none; padding: 0; margin: 0; font: inheri
 .comp-edit input { width: 100%; }
 .card.rage.min { padding-top: 6px; padding-bottom: 6px; }
 .card.rage .rage-btns { display: flex; gap: 6px; align-items: center; }
+
+/* ---------- Фракции ---------- */
+.fx-card { border-left: 3px solid var(--c); }
+.fx-name { background: transparent; border: 0; padding: 0; font-weight: 700; text-align: left; flex: 1; }
+.fx-name:hover { background: transparent !important; color: var(--primary); }
+.fx-clock { display: flex; align-items: center; gap: 3px; }
+.fx-seg { width: 18px; height: 12px; padding: 0; border-radius: 3px; border: 1px solid var(--c); background: transparent; }
+.fx-seg.on { background: var(--c); }
+.fx-seg:hover { background: color-mix(in srgb, var(--c) 45%, transparent) !important; }
+.fx-clock .small { margin-left: 4px; }
+.fx-signs { margin: 0; padding-left: 20px; font-size: 12px; display: flex; flex-direction: column; gap: 2px; }
+.fx-signs li.done { color: var(--muted); text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--c) 70%, transparent); }
+.fx-signs li.next { font-weight: 600; }
+.fx-signs li.next::marker { color: var(--c); }
+.fx-back, .fx-notes { font-size: 12px; padding: 4px 6px; border-radius: 6px; background: var(--chip); }
+.fx-notes { white-space: pre-wrap; }
+.fx-clue { padding: 3px 6px; font-size: 12px; }
+.fx-num { min-width: 16px; align-self: center; }
+.fx-color { width: 18px; height: 18px; padding: 0; border-radius: 50%; background: var(--c); border: 2px solid transparent; }
+.fx-color.on { border-color: var(--text); }
+.fx-turn-row { border-left: 3px solid var(--c); padding: 4px 0 4px 8px; display: flex; flex-direction: column; gap: 3px; align-items: flex-start; }
+.fx-turn-row .title-row { width: 100%; }
+.fx-grid-wrap { overflow-x: auto; }
+.fx-grid { border-collapse: collapse; font-size: 11px; }
+.fx-grid th { font-weight: 600; text-align: left; white-space: nowrap; max-width: 110px; overflow: hidden; text-overflow: ellipsis; padding: 2px 4px; }
+.fx-grid tr:first-child th { height: 90px; vertical-align: bottom; max-width: 22px; padding: 0; }
+.fx-grid tr:first-child th span { display: inline-block; writing-mode: vertical-rl; transform: rotate(180deg); max-height: 88px; overflow: hidden; text-overflow: ellipsis; }
+.fx-grid td { text-align: center; padding: 2px; }
+.fx-dot { width: 14px; height: 14px; padding: 0; border-radius: 50%; border: 1px solid var(--c); background: transparent; opacity: .45; }
+.fx-dot.on { background: var(--c); opacity: 1; }
+.fx-warn { border-color: #d69e2e; background: color-mix(in srgb, #d69e2e 14%, transparent); }
+label.fx-cell { display: grid; grid-template-columns: 110px 1fr; gap: 6px; align-items: center; }
+.fx-cell span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fx-cell input { padding: 3px 6px; }
+.fx-cell input:placeholder-shown { border-style: dashed; }
+.fx-locname { font-weight: 700; }
+.fx-log { border-left: 3px solid var(--c); padding: 2px 0 4px 8px; display: flex; flex-direction: column; gap: 3px; }
+.fx-log input { padding: 3px 6px; }
+.fx-file { flex: 1; display: flex; } .fx-file span { flex: 1; text-align: center; background: var(--chip); border: 1px solid var(--line); border-radius: 8px; padding: 5px 8px; cursor: pointer; }
+.fx-file span:hover { background: var(--chip-hover); }

@@ -26,6 +26,7 @@ import { loadHeal, healFormula } from "./heal.js";
 import { loadBulk, bulkSummary, fmtBulk } from "./bulk.js";
 import { companionsOf, KIND_RU as COMP_KIND_RU, familiarStats, parseAttacks, parseSkills } from "./companions.js";
 import { situationToggles, precisionFor, parseCustom } from "./precision.js";
+import { initFactions, renderFactions, factionClick, factionChange, factionImport } from "./factions.js";
 import { INSTINCTS, canRage, detectInstinct, rageDamage, rageTemp, rageSelfDamage, isRangedWeapon, rageFeatures } from "./barbarian.js";
 
 // ?token=<id> — окно открыто из контекстного меню токена
@@ -541,7 +542,7 @@ function renderAsk() {
 // ---------- отрисовка ----------
 const TABS = [
   ["main", "Лист"], ["skills", "Навыки"], ["attacks", "Атаки"], ["kin", "Импульсы"], ["spells", "Магия"],
-  ["feats", "Черты"], ["gear", "Вещи"], ["comp", "Спутники"], ["history", "История"], ["combat", "Бой"], ["party", "Группа"], ["chars", "⚙"],
+  ["feats", "Черты"], ["gear", "Вещи"], ["comp", "Спутники"], ["history", "История"], ["combat", "Бой"], ["party", "Группа"], ["world", "Фракции"], ["chars", "⚙"],
 ];
 
 function render() {
@@ -553,6 +554,7 @@ function render() {
   const sheetTabs = new Set(["main", "skills", "attacks", "kin", "spells", "feats", "gear", "comp", "history"]);
   if (sheetTabs.has(ui.tab) && !c) ui.tab = rec ? "main" : "chars";
   const tabs = TABS.filter(([k]) => c || !sheetTabs.has(k))
+    .filter(([k]) => k !== "world" || isGM())
     .filter(([k]) => k !== "kin" || (c && isKineticist(c)))
     .filter(([k]) => k !== "spells" || (c && (c.casters.length || c.focus.length)))
     .filter(([k]) => k !== "comp" || (c && (companionsOf(c, rec.st).length || hasFeat(c, /familiar|companion|eidolon/i) || ui.tab === "comp")))
@@ -560,7 +562,9 @@ function render() {
     .join("");
 
   let body;
+  if (ui.tab === "world" && !isGM()) ui.tab = rec ? "main" : "chars";
   if (ui.tab === "chars") body = renderChars();
+  else if (ui.tab === "world") body = renderFactions();
   else if (ui.tab === "party") body = renderParty();
   else if (ui.tab === "combat") body = renderCombat();
   else if (!c) body = renderWaiting(rec);
@@ -2789,6 +2793,7 @@ app.addEventListener("click", (ev) => {
     return a?.choices[Number(d.ask)]?.fn?.();
   }
   if (d.tab) { ui.tab = d.tab; return render(); }
+  if (d.fx && isGM()) return factionClick(d);
   if (d.ref) {
     return openRef({ name: d.ref, kind: d.refKind, rank: d.refRank ? Number(d.refRank) : undefined, dc: d.refDc, atk: d.refAtk }, !!d.refPush);
   }
@@ -3138,6 +3143,12 @@ app.addEventListener("change", async (ev) => {
     if (rec.owner) notify(`«${rec.name}» выдан игроку ${rec.ownerName}`, "SUCCESS");
     return;
   }
+  if (t.dataset.fxf && isGM()) return factionChange(t);
+  if (t.id === "fxFile" && t.files?.[0]) {
+    try { await factionImport(t.files[0]); notify("Фракции загружены", "SUCCESS"); }
+    catch (err) { notify("Ошибка импорта: " + err.message, "ERROR"); }
+    return;
+  }
   if (t.dataset.init) return setInit(t.dataset.init, t.value);
   if (t.dataset.medTarget) { ui.medTarget = { ...ui.medTarget, [t.dataset.medTarget]: t.value }; return render(); }
   if (t.dataset.initSkill) { ui.initSkill = { ...ui.initSkill, [t.dataset.initSkill]: t.value }; return; }
@@ -3194,6 +3205,8 @@ async function followSelection(selection) {
     render();
   }
 }
+
+initFactions({ render: () => render(), session: () => session.n || 1, notify: (t) => notify(t) });
 
 // ---------- запуск ----------
 if (inOBR) {
