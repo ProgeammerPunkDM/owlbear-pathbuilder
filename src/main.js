@@ -458,6 +458,18 @@ function addCharacter(raw, pbId, carry, forceId) {
   if (!forceId) {
     // Тот же номер экспорта Pathbuilder, но другой персонаж — заводим нового, а не заменяем
     if (pbId && roster[id] && (roster[id].pbName || roster[id].name) !== c.name) id = `pb${pbId}-${Date.now().toString(36)}`;
+    // Новый номер экспорта (Pathbuilder выдаёт его при каждом экспорте), а персонаж с таким именем уже есть —
+    // спрашиваем, обновить его или добавить ещё одного, чтобы прокачка не плодила двойников
+    if (pbId && !roster[id]) {
+      const same = Object.values(roster).find((r) => (r.pbName || r.name) === c.name && canSee(r));
+      if (same) {
+        return askConfirm(
+          `В комнате уже есть «${same.name}» (${same.level} ур.). Обновить его до ${c.level} ур. (прогресс и история сохранятся) или добавить ещё одного?`,
+          "Обновить", () => addCharacter(build, pbId, carry, same.id),
+          "Добавить нового", () => addCharacter(build, pbId, carry, "pb" + pbId)
+        );
+      }
+    }
     if (!id) {
       // Импорт файлом/текстом: персонаж с таким именем уже есть — спрашиваем, обновить или добавить
       const same = Object.values(roster).find((r) => (r.pbName || r.name) === c.name && canSee(r));
@@ -485,7 +497,8 @@ function addCharacter(raw, pbId, carry, forceId) {
     ownerName: prev ? prev.ownerName : mineByDefault ? ctx.playerName : "",
     createdBy: prev?.createdBy || ctx.playerId,
     sum: summaryOf(c),
-    st: { ...st, hp: Math.min(st.hp, c.hpMax) },
+    // Выросли максимальные ОЗ (новый уровень, Телосложение, черта) — текущие ОЗ растут на ту же величину
+    st: { ...st, hp: Math.min(c.hpMax, st.hp + (prev?.sum?.hpMax && c.hpMax > prev.sum.hpMax ? c.hpMax - prev.sum.hpMax : 0)) },
   };
   if (prev?.fa) rec.fa = prev.fa;
   setActive(id);
