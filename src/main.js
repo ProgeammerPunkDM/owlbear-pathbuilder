@@ -782,6 +782,14 @@ function renderWaiting(rec) {
     После первой загрузки лист сохранится у вас.</p></div>`;
 }
 
+/** Здоровье для выбора цели: свои ОЗ — числом, чужие — только словами («Слегка ранен») */
+function hpLabel(r) {
+  const max = effSummary(r).hpMax;
+  return canSee(r) ? `ОЗ ${r.st.hp}/${max}` : hpState(r.st.hp, max).label;
+}
+/** Для общего чата: без чисел, только состояние */
+const hpWord = (hp, max) => hpState(hp, max).label.toLowerCase();
+
 function healthHtml(rec) {
   const max = effSummary(rec).hpMax;
   if (canSee(rec)) {
@@ -1555,7 +1563,7 @@ function renderMedicine(c, rec) {
   const dcChips = MED_DC.filter(([, , r]) => med.rank >= r).map(([d, b]) =>
     `<button class="chip ${dc === d ? "on" : ""}" data-med-dc="${rid}|${d}" ${dis} title="${b ? `+${b} к лечению` : "обучен"}">КС ${d}</button>`).join("");
   const targets = Object.values(roster).filter((r) => r.sum).map((r) =>
-    `<option value="${esc(r.id)}" ${r.id === target ? "selected" : ""}>${esc(r.name)}${r.id === rec.id ? " (сам)" : ""} — ОЗ ${r.st.hp}/${effSummary(r).hpMax}</option>`).join("");
+    `<option value="${esc(r.id)}" ${r.id === target ? "selected" : ""}>${esc(r.name)}${r.id === rec.id ? " (сам)" : ""} — ${esc(hpLabel(r))}</option>`).join("");
   const imm = (roster[target]?.st?.bmImm || []).includes(rec.id);
   return `<div class="card med"><div class="wname">⚕ Медицина <span class="muted small">${fmtMod(med.value)}</span></div>
     <div class="chips">${dcChips}</div>
@@ -1599,7 +1607,7 @@ function medicine(id, kind) {
   logEvent("roll", `${rec.name}: ${name} (Медицина) — 🎲${d20} ${fmtMod(med.value)} = ${total} против КС ${dc}: ${DEGREE_RU[g]}`,
     { label: name, d20, mod: med.value, total, diceSum: luck.sum, diceExp: luck.exp }, rec);
   const res = g >= 2 ? `лечение 🎲 ${f} = ${r.total} (${r.text})` : g === 0 ? `урон 🎲 1d8 = ${r.total}` : "без эффекта";
-  sendRollFor(rec, `⚕ ${rec.name}: ${name} → ${target.name} — Медицина 🎲${d20} ${fmtMod(med.value)} = ${total} против КС ${dc}: ${DEGREE_RU[g]}; ${res} · ОЗ ${before} → ${after}/${max}${kind === "tw" ? " · иммунитет к Лечению ран на 1 час" : " · иммунитет к вашей Боевой медицине на день"}`,
+  sendRollFor(rec, `⚕ ${rec.name}: ${name} → ${target.name} — Медицина 🎲${d20} ${fmtMod(med.value)} = ${total} против КС ${dc}: ${DEGREE_RU[g]}; ${res} · ${target.name}: ${hpWord(after, max)}${kind === "tw" ? " · иммунитет к Лечению ран на 1 час" : " · иммунитет к вашей Боевой медицине на день"}`,
     g === 3 ? "SUCCESS" : g === 0 ? "ERROR" : "DEFAULT");
 }
 
@@ -2164,12 +2172,12 @@ function healPanel(e, rank, L, ctx) {
   const isHeal = /^heal$/i.test(e.n);
   const a = isHeal ? (ui.healA || 2) : 0;
   if (isHeal && a === 2) f += `+${8 * rank}`;
-  const people = Object.values(roster).filter((r) => r.sum && canSee(r));
+  // Все персонажи группы (как во вкладке «Группа»), а не только свои
+  const people = Object.values(roster).filter((r) => r.sum && (isGM() || r.owner || canSee(r))).sort(byName);
   const sel = (ui.healT || []).filter((id) => roster[id]);
   if (!sel.length && !ui.healT) sel.push(activeRec().id);
   const chips = people.map((r) => {
-    const max = effSummary(r).hpMax;
-    return `<button class="chip ${sel.includes(r.id) ? "on" : ""}" data-heal-t="${esc(r.id)}">${esc(r.name)} <span class="muted small">${r.st.hp}/${max}</span></button>`;
+    return `<button class="chip ${sel.includes(r.id) ? "on" : ""}" data-heal-t="${esc(r.id)}">${esc(r.name)} <span class="muted small">${esc(hpLabel(r))}</span></button>`;
   }).join("");
   const acts = isHeal ? `<div class="chips">${[[1, "◆ касание"], [2, `◆◆ 30 фт, +${8 * rank}`], [3, "◆◆◆ взрыв 30 фт, все в нём"]].map(([n, l]) =>
     `<button class="chip ${a === n ? "on" : ""}" data-heal-a="${n}">${l}</button>`).join("")}</div>` : "";
@@ -2196,7 +2204,7 @@ function castHeal(_, f, name) {
       let after = before;
       updateRec(id, (s) => { s.hp = Math.min(max, s.hp + r.total); afterHeal(s); after = s.hp; },
         `${name} от ${rec.name}: лечение ${r.total} (ОЗ ${before} → ${after})`, { kind: "heal", n: r.total });
-      res.push(`${t.name} ${before} → ${after}/${max}`);
+      res.push(`${t.name}: ${hpWord(after, max)}`);
     }
   });
   logEvent("roll", `${rec.name}: ${name} — лечение ${r.total}`, { label: name, total: r.total, diceSum: luck.sum, diceExp: luck.exp }, rec);
@@ -3355,6 +3363,7 @@ app.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { const k = fi
 
 // вне Owlbear — для проверки «чужих» перерисовок
 if (typeof window !== "undefined") window.__renderSoon = () => renderSoon();
+if (typeof window !== "undefined" && !inOBR) window.__ctx = ctx; // для проверок вне Owlbear
 
 /** Перерисовка без потери фокуса в поле ввода */
 function renderSoon() {
