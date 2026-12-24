@@ -1213,7 +1213,7 @@ function impulseData() {
 }
 
 function kinInfo(rec, c) {
-  const list = characterImpulses(c, impulseData() || {});
+  const list = characterImpulses(c, impulseData() || {}, rec.st.imps);
   const auto = detectElements(c, list);
   const els = rec.st.kinEl?.length ? rec.st.kinEl : auto;
   const base = charOf(rec);
@@ -1989,7 +1989,11 @@ function renderKin(c, rec) {
   if (!impulseTable) return head + blast + `<p class="muted">Загружаю импульсы…</p>`;
   const imps = k.list.map((imp) => renderImpulse(imp, c, rec, k)).join("")
     || `<p class="muted">Импульсы в билде не найдены.</p>`;
-  return head + blast + `<div class="wname" style="margin:8px 2px">Импульсы</div>` + imps +
+  const have = new Set(k.list.map((i) => i.name));
+  const addRow = can ? `<div class="wrow"><input id="impAdd" list="impAddList" placeholder="Добавить импульс вручную…" autocomplete="off"/>
+      <datalist id="impAddList">${Object.entries(impulseTable).filter(([n, v]) => !have.has(n) && v.l <= c.level).map(([n, v]) => `<option value="${esc(n)}">${esc(v.rn || "")} · ${v.l} ур.</option>`).join("")}</datalist>
+      <button class="mini" data-action="imp-add" data-rec="${rid}">＋ Добавить</button></div>` : "";
+  return head + blast + `<div class="wname" style="margin:8px 2px">Импульсы</div>` + imps + addRow +
     `<p class="muted small">Описания — из открытых данных системы PF2e для Foundry VTT (на английском); урон уже посчитан для ${c.level} уровня.</p>`;
 }
 
@@ -2053,8 +2057,8 @@ function renderImpulse(imp, c, rec, k) {
   const lang = localStorage.getItem("pf2-imp-lang") || "ru";
   const useRu = lang === "ru" && !!imp.ru;
   return `<div class="card impulse">
-    <div class="title-row"><div>${refBtn(imp.name, { kind: "feat", dc: k.dc, atk: k.atk, html: `<b>${esc(imp.name)}</b>${imp.rn ? ` / ${esc(imp.rn)}` : ""}` })}
-      <span class="act-g">${actionsGlyph(imp.a)}</span></div><span class="muted small">${esc(els)} · ${imp.l} ур.</span></div>
+    <div class="title-row"><div>${refBtn(imp.name, { kind: imp.cf ? "action" : "feat", dc: k.dc, atk: k.atk, html: `<b>${esc(imp.name)}</b>${imp.rn ? ` / ${esc(imp.rn)}` : ""}` })}
+      <span class="act-g">${actionsGlyph(imp.a)}</span></div><span class="muted small">${esc(imp.cf ? "классовый" : els || "любая стихия")} · ${imp.l} ур.${imp.manual && canEditConds(rec) ? ` <button class="mini" data-imp-del="${esc(imp.name)}" data-rec="${esc(rec.id)}" title="Убрать импульс, добавленный вручную">✕</button>` : ""}</span></div>
     <div class="traits">${traits}</div>
     ${attack}
     ${open ? "" : quick ? `<div class="imp-quick">${quick}</div>` : ""}
@@ -3953,6 +3957,7 @@ app.addEventListener("click", (ev) => {
     return updateRec(d.rec, (s) => { if (cur === d.rageInst) delete s.instinct; else s.instinct = d.rageInst; },
       `Инстинкт варвара: ${cur === d.rageInst ? "не выбран" : INSTINCTS[d.rageInst].ru}`);
   }
+  if (d.impDel) return updateRec(d.rec, (s) => { s.imps = (s.imps || []).filter((n) => n !== d.impDel); }, `Убран импульс «${d.impDel}»`);
   if (d.kinEl) {
     const rec = roster[d.rec];
     const c = rec && charOf(rec);
@@ -4201,6 +4206,12 @@ app.addEventListener("click", (ev) => {
     case "rage-start": return startRage(d.rec);
     case "rage-end": return endRage(d.rec);
     case "rage-opt": ui.rageOpt = { ...ui.rageOpt, [d.rec]: !ui.rageOpt?.[d.rec] }; return render();
+    case "imp-add": {
+      const q = document.getElementById("impAdd").value.trim().toLowerCase();
+      const hit = Object.entries(impulseTable || {}).find(([n, v]) => n.toLowerCase() === q || v.rn?.toLowerCase() === q);
+      if (!hit) return notify("Выберите импульс из списка подсказок", "WARNING");
+      return updateRec(d.rec, (s) => { s.imps = [...new Set([...(s.imps || []), hit[0]])]; }, `Добавлен импульс «${hit[0]}»`);
+    }
     case "kin-el-reset": return updateRec(d.rec, (s) => { delete s.kinEl; }, "Стихии кинетика: по билду");
     case "wt-save": case "wt-reset": {
       const rec = activeRec();

@@ -46,18 +46,28 @@ export function attenuator(c) {
   return /greater|major/i.test(it.name) ? 2 : 1;
 }
 
-const norm = (s) => String(s || "").toLowerCase().replace(/[’`]/g, "'").trim();
+/** Для сравнения названий: без регистра, апострофов, дефисов, пробелов и уточнений в скобках */
+const norm = (s) => String(s || "").toLowerCase().replace(/\([^)]*\)/g, "").replace(/[^a-z0-9]/g, "");
 
-/** Импульсы персонажа: черты из билда, найденные в таблице */
-export function characterImpulses(c, table) {
+/**
+ * Импульсы персонажа:
+ *  — классовые (cf): их дают особенности класса, а не черты (Base Kinesis с 1 ур., Extract Element с 3 ур.);
+ *  — выбранные чертами: ищем и в названии черты, и в её выборе («Gate's Threshold» → импульс), и в особенностях;
+ *  — добавленные вручную (manual).
+ */
+export function characterImpulses(c, table, manual = []) {
   const index = new Map(Object.keys(table).map((k) => [norm(k), k]));
   const out = [];
   const seen = new Set();
-  for (const f of c.feats || []) {
-    const key = index.get(norm(f.name));
-    if (key && !seen.has(key)) { seen.add(key); out.push({ name: key, ...table[key] }); }
-  }
-  return out.sort((a, b) => a.l - b.l || a.name.localeCompare(b.name));
+  const add = (n, more) => {
+    const key = index.get(norm(n));
+    if (key && !seen.has(key)) { seen.add(key); out.push({ name: key, ...table[key], ...more }); }
+  };
+  if (isKineticist(c)) for (const [k, v] of Object.entries(table)) if (v.cf && c.level >= v.l) add(k);
+  for (const f of c.feats || []) { add(f.name); add(f.extra); }
+  for (const x of c.specials || []) add(x);
+  for (const n of manual) add(n, { manual: true });
+  return out.sort((a, b) => (b.cf || 0) - (a.cf || 0) || a.l - b.l || a.name.localeCompare(b.name));
 }
 
 /** Стихии кинетика: из названий особенностей/черт («Fire Gate» и т. п.) и из стихий импульсов */
