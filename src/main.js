@@ -29,7 +29,7 @@ import { companionsOf, KIND_RU as COMP_KIND_RU, familiarStats, parseAttacks, par
 import { loadTactics, allTactics, tacticInfo, TAC_TRAIT_RU, TIER_RU, tierOpen, FREQ_RU, isCommander, prepMax, squadMax, folioOf } from "./commander.js";
 import { situationToggles, precisionFor, parseCustom } from "./precision.js";
 import { initFactions, renderFactions, factionClick, factionChange, factionImport } from "./factions.js";
-import { INSTINCTS, canRage, detectInstinct, rageDamage, rageTemp, rageSelfDamage, isRangedWeapon, rageFeatures } from "./barbarian.js";
+import { INSTINCTS, canRage, hasFootfalls, detectInstinct, rageDamage, rageTemp, rageSelfDamage, isRangedWeapon, rageFeatures } from "./barbarian.js";
 
 // ?token=<id> — окно открыто из контекстного меню токена
 const TOKEN_ID = new URLSearchParams(location.search).get("token");
@@ -171,11 +171,13 @@ function speedFinal(c, rec) {
   const pbGear = speedPenalties(base, { inHand: true }).items.reduce((a, it) => a + it.v, 0);
   const bonus = (base.speedBonus || 0) - pbGear;
   if (bonus > 0) add("Черты и предметы (Pathbuilder)", bonus, "build");
+  // Если Pathbuilder не прибавил +5 за Яростную поступь (варвар с 3 ур.) — прибавляем сами
+  else if (hasFootfalls(base)) add("Яростная поступь", 5, "build");
   for (const it of speedPenalties(base, rec.st?.shield).items) add(it.t, it.v, "gear");
   const cx = expand(condsOf(rec) || {});
   if (cx.encumbered) add("Перегружен", -10, "cond");
   if (rec.st?.rage && canRage(base)) {
-    if (/furious footfalls/i.test((base.specials || []).join("|"))) add("Ярость: Яростная поступь", 5, "rage");
+    if (hasFootfalls(base)) add("Ярость: Яростная поступь", 5, "rage");
     const inst = instinctOf(base, rec);
     if (rec.st.rage.opt && INSTINCTS[inst]?.speed) add(`Ярость: ${INSTINCTS[inst].opt || INSTINCTS[inst].ru}`, INSTINCTS[inst].speed, "rage");
   }
@@ -1050,7 +1052,13 @@ function stat(label, value, action, title = "") {
 }
 
 /** Погиб ли персонаж: «При смерти» дошло до предела (4 − Обречён) */
-const isDead = (rec) => { const k = rec?.st?.conds || {}; return !!k.dying && k.dying >= 4 - (k.doomed || 0); };
+/** Предел «При смерти»: 4, с чертой Diehard — 5 (страж получает её на 3 ур.: Tough to Kill), минус «Обречён» */
+function deathLimit(rec, conds) {
+  const c = charOf(rec);
+  const hard = c && (hasFeat(c, /^(diehard|tough to kill)$/i) || (/guardian/i.test(c.className) && c.level >= 3));
+  return (hard ? 5 : 4) - (conds?.doomed || 0);
+}
+const isDead = (rec) => { const k = rec?.st?.conds || {}; return !!k.dying && k.dying >= deathLimit(rec, k); };
 
 function deathBanner(rec) {
   if (!isDead(rec)) return "";
@@ -1742,7 +1750,7 @@ function rageAdjust(c, rec) {
     return { ...w, extra: [...w.extra, `${x} ярость${type ? ` (${type})` : ""}`] };
   });
   let speed = c.speed;
-  if (/furious footfalls/i.test((c.specials || []).join("|"))) speed += 5;
+  if (hasFootfalls(c)) speed += 5;
   if (r.opt && INSTINCTS[inst]?.speed) speed += INSTINCTS[inst].speed;
   return { ...c, weapons, speed, notes, raging: true };
 }
@@ -3380,7 +3388,7 @@ function applyDamage(s, rec, n) {
   }
 }
 function checkDeath(s, rec) {
-  const limit = 4 - (s.conds.doomed || 0);
+  const limit = deathLimit(rec, s.conds);
   if (s.conds.dying >= limit) notify(`☠ ${rec.name} погибает («При смерти ${s.conds.dying}», предел ${limit})`, "ERROR");
 }
 /** Лечение выводит из «При смерти»: «Ранен» +1 */
@@ -3526,7 +3534,7 @@ function restoreDrafts() {
 }
 app.addEventListener("input", (ev) => {
   const el = ev.target;
-  if (!/INPUT|TEXTAREA|SELECT/.test(el.tagName) || el.type === "checkbox" || el.id === "skillFilter") return;
+  if (!/INPUT|TEXTAREA|SELECT/.test(el.tagName) || el.type === "checkbox" || el.type === "file" || el.id === "skillFilter") return;
   const k = fieldKey(el);
   if (k) drafts.set(k, el.value);
 }, true);

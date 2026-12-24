@@ -97,9 +97,14 @@ export function computeCharacter(b) {
   const skills = SKILLS.map(([key, en, ru, ab]) => ({
     key, en, label: ru, ability: ab, ...stat(P[key], ab, en),
   }));
-  for (const lore of b.lores || []) {
-    const [name, rank] = Array.isArray(lore) ? lore : [lore?.name, lore?.prof];
-    if (!name) continue;
+  const lores = (b.lores || []).map((l) => (Array.isArray(l) ? [l[0], num(l[1])] : [l?.name, num(l?.prof)])).filter(([n]) => n);
+  // Командир: Знание военного дела растёт само (обучен; эксперт с 3 ур., мастер с 7, легенда с 15)
+  if (/commander/i.test([b.class, b.dualClass].join(" "))) {
+    const min = level >= 15 ? 8 : level >= 7 ? 6 : level >= 3 ? 4 : 2;
+    const war = lores.find(([n]) => /^warfare( lore)?$/i.test(String(n).trim()));
+    if (war) war[1] = Math.max(war[1], min); else lores.unshift(["Warfare", min]);
+  }
+  for (const [name, rank] of lores) {
     skills.push({
       key: "lore:" + name, en: name + " Lore", label: "Знание: " + name, ability: "int", lore: true,
       ...stat(rank, "int", name + " Lore", "Lore"),

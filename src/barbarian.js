@@ -25,6 +25,8 @@ const hasName = (c, re) =>
   (c.specials || []).some((s) => re.test(String(s))) || (c.feats || []).some((f) => re.test(String(f.name)));
 
 export const isBarbarian = (c) => /barbarian/i.test(c?.className || "");
+/** Яростная поступь: варвар с 3 ур. (у доремастерного вместо неё «Deny Advantage») */
+export const hasFootfalls = (c) => hasName(c, /^furious footfalls$/i) || (isBarbarian(c) && c.level >= 3 && !hasName(c, /^deny advantage$/i));
 export const canRage = (c) => !!c && (isBarbarian(c) || hasName(c, /^(rage|barbarian dedication)$/i));
 
 /** Инстинкт из билда: «Fury Instinct», «Dragon Instinct (Red)» и т. п. */
@@ -60,6 +62,6 @@ export function rageFeatures(c, instinct) {
   if (I?.note) out.push(I.note);
   if (hasName(c, /^raging resistance$/i) || (isBarbarian(c) && c.level >= 9)) out.push(`сопротивление ${3 + (c.abil?.con || 0)} (по инстинкту)`);
   if (hasName(c, /^brutality$/i) || (isBarbarian(c) && c.level >= 5)) out.push("эффекты крит. специализации для оружия ближнего боя и безоружных атак");
-  if (hasName(c, /^furious footfalls$/i)) out.push("скорость +10 фт вместо +5");
+  if (hasFootfalls(c)) out.push("скорость +10 фт вместо +5");
   return out;
 }
