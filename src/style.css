@@ -349,3 +349,8 @@ label.fx-cell { display: grid; grid-template-columns: 110px 1fr; gap: 6px; align
 .fx-log input { padding: 3px 6px; }
 .fx-file { flex: 1; display: flex; } .fx-file span { flex: 1; text-align: center; background: var(--chip); border: 1px solid var(--line); border-radius: 8px; padding: 5px 8px; cursor: pointer; }
 .fx-file span:hover { background: var(--chip-hover); }
+.spell-cast{display:inline-flex;align-items:center;gap:2px}
+.spell-cast .mini{padding:0 6px}
+.cast-sheet .ref-body{display:flex;flex-direction:column;gap:8px}
+.cast-acts{display:flex;flex-direction:column;gap:4px}
+.cast-acts .chip{text-align:left;white-space:normal;line-height:1.3}

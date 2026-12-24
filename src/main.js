@@ -766,7 +766,7 @@ function render() {
     ${c && sheetTabs.has(ui.tab) ? renderActions(rec, true) + renderCondBar(rec, "sheet") + renderRage(c, rec) : ""}
     <nav class="tabs">${tabs}</nav>
     <div class="content">${renderAsk()}${body}</div>
-    ${renderLog()}${renderRefSheet()}`;
+    ${renderLog()}${renderRefSheet()}${renderCast()}`;
   restoreDrafts();
   const content = document.querySelector(".content");
   if (content) content.scrollTop = scroll;
@@ -2158,36 +2158,205 @@ function renderRefEntry(e, top, c) {
     ${traits ? `<div class="traits">${traits}</div>` : ""}
     ${rows.length ? `<div class="ref-rows">${rows.join("")}</div>` : ""}
     ${atk || dmg ? `<div class="wrow">${atk}${dmg}</div>` : ""}
-    ${isSpell ? healPanel(e, rank, L, ctx) : ""}
+    ${isSpell ? `<div class="wrow"><button class="primary" data-cast="any|${esc(top.ci ?? "")}|${rank || 0}|0|${esc(e.n)}" title="Выбрать действия и цели; ячейка тратится после подтверждения">✦ Сотворить${rank && !e.ct ? ` (${rank} круг)` : ""}</button></div>` : ""}
     <div class="ref-text">${renderRich(e.d, ctx)}</div>
     ${e.ru ? `<div class="ref-ru"><div class="ref-ru-h">Перевод${e.rn ? ` · ${esc(e.rn)}` : ""}</div><div class="ref-text">${renderRich(e.ru, { ...ctx, ru: true })}</div></div>` : ""}`;
 }
 
-/** Лечащее заклинание: выбрать союзников и применить лечение сразу к их ОЗ */
-function healPanel(e, rank, L, ctx) {
-  if (!(e.t || []).includes("healing") || !e.dm?.length || !activeRec()) return "";
-  const times = e.hi ? Math.floor((rank - e.l) / e.hi.i) : 0;
-  let f;
-  try { f = evalFormula(heighten(e.dm[0].f, e.hi?.d?.[0], times), L, ctx); } catch { return ""; }
-  const isHeal = /^heal$/i.test(e.n);
-  const a = isHeal ? (ui.healA || 2) : 0;
-  if (isHeal && a === 2) f += `+${8 * rank}`;
-  // Все персонажи группы (как во вкладке «Группа»), а не только свои
-  const people = Object.values(roster).filter((r) => r.sum && (isGM() || r.owner || canSee(r))).sort(byName);
-  const sel = (ui.healT || []).filter((id) => roster[id]);
-  if (!sel.length && !ui.healT) sel.push(activeRec().id);
-  const chips = people.map((r) => {
-    return `<button class="chip ${sel.includes(r.id) ? "on" : ""}" data-heal-t="${esc(r.id)}">${esc(r.name)} <span class="muted small">${esc(hpLabel(r))}</span></button>`;
-  }).join("");
-  const acts = isHeal ? `<div class="chips">${[[1, "◆ касание"], [2, `◆◆ 30 фт, +${8 * rank}`], [3, "◆◆◆ взрыв 30 фт, все в нём"]].map(([n, l]) =>
-    `<button class="chip ${a === n ? "on" : ""}" data-heal-a="${n}">${l}</button>`).join("")}</div>` : "";
-  return `<div class="card heal-panel"><div class="wname">💚 Вылечить союзников <span class="muted small">${esc(f)}${rank !== e.l ? ` · ${rank} круг` : ""}</span></div>
-    ${acts}<div class="chips">${chips}</div>
-    <button data-heal-do="${esc(f)}" data-heal-f="${esc(f)}" data-heal-name="${esc(e.n)}" ${sel.length ? "" : "disabled"}>🎲 Бросить и вылечить${sel.length > 1 ? ` (${sel.length})` : ""}</button>
-    <div class="muted small">Один бросок на всех выбранных. Нежить такое лечение ранит: урон ей бросайте кнопкой выше.</div></div>`;
+// ---------- сотворение заклинания: круг → действия → цели → подтверждение ----------
+/** Варианты числа действий: 2 → [2]; «1 to 3» → [1,2,3]; «1 or 2» → [1,2]; реакция и т. п. → null */
+function spellActions(e) {
+  const a = e?.a;
+  if (typeof a === "number") return [a];
+  const m = /^(\d)\s*(to|or)\s*(\d)$/.exec(String(a || "").trim());
+  if (!m) return null;
+  const x = +m[1], y = +m[3];
+  return m[2] === "to" ? Array.from({ length: y - x + 1 }, (_, i) => x + i) : [x, y];
+}
+/** Что даёт каждое число действий — строки «1 …», «2 (концентрация) …» из описания */
+function actionNotes(e) {
+  const out = {};
+  for (const line of String(e?.ru || "").split("\n")) {
+    const m = /^([123]) действи[а-я]*(?: \(([^)]*)\))?:\s*(.+)$/.exec(line.trim());
+    if (m) out[m[1]] = m[3];
+  }
+  if (Object.keys(out).length) return out;
+  for (const line of String(e?.d || "").split("\n")) {
+    const m = /^([123]) (?:\(([^)]*)\) )?(.+)$/.exec(line.trim());
+    if (m) out[m[1]] = m[3];
+  }
+  return out;
+}
+/** Заклинание обычно творят на союзников: лечение, «согласное существо», без спасброска и атаки */
+const allyTargeted = (e) => !!e && ((e.t || []).includes("healing") || /willing|ally|allies/i.test(e.tg || "")
+  || (!e.sv && !(e.t || []).includes("attack") && /creature/i.test(e.tg || "")));
+function castMaxTargets() {
+  const k = ui.cast, e = castEntry(k);
+  if (!e) return 1;
+  if (/^heal$|^harm$/i.test(e.n) && k.actions === 3) return 99;
+  const m = /up to (\d+)|(\d+) (?:willing |living |willing living )*creatures/i.exec(e.tg || "");
+  if (m) return +(m[1] || m[2]);
+  return /creatures/i.test(e.tg || "") ? 99 : 1;
+}
+const castEntry = (k) => { const en = k && refCache.get(k.name); return en ? pick(en, "spell") : null; };
+
+/** Источник заклинания: ячейка подготовки, ячейка круга (спонтанный), очко фокуса или чары */
+function findCastSource(c, st, name, rank) {
+  for (const [ci, cs] of c.casters.entries()) {
+    for (const r of cs.ranks.filter(Boolean)) {
+      if (isPrepared(cs)) {
+        const { list } = prepOf(cs, ci, r, st);
+        const cast = st.pcast?.[`${ci}:${r.rank}`] || [];
+        const i = list.findIndex((n, j) => n === name && !cast[j] && (!rank || r.rank === rank));
+        if (i >= 0) return { src: r.rank ? "prep" : "cantrip", ci, rank: r.rank, i };
+      } else if ([...(r.spells || [])].includes(name) && (!rank || r.rank === rank)) return { src: r.rank ? "spont" : "cantrip", ci, rank: r.rank, i: 0 };
+    }
+  }
+  for (const [fi, f] of c.focus.entries()) {
+    if (f.spells.includes(name)) return { src: "focus", ci: "f" + fi, rank: 0, i: 0 };
+    if (f.cantrips.includes(name)) return { src: "cantrip", ci: "f" + fi, rank: 0, i: 0 };
+  }
+  return null;
 }
 
-function castHeal(_, f, name) {
+function openCast(spec) {
+  const [src0, ci0, rank0, i0, ...nm] = spec.split("|");
+  const name = nm.join("|");
+  const rec = activeRec(), c = activeChar();
+  if (!rec || !c) return;
+  let k = { src: src0, ci: ci0, rank: Number(rank0), i: Number(i0), name, targets: null, actions: null, free: false };
+  if (src0 === "any") {
+    const f = findCastSource(c, rec.st, name, Number(rank0)) || findCastSource(c, rec.st, name, 0);
+    k = f ? { ...k, ...f } : { ...k, src: "free", free: true };
+  }
+  ui.cast = k;
+  ui.refStack = null;
+  if (!refCache.has(name)) {
+    refCache.set(name, null);
+    lookup(name).then((e) => { refCache.set(name, e); render(); });
+  }
+  render();
+}
+
+function castCaster(c, k) {
+  if (String(k.ci).startsWith("f")) { const f = c.focus[Number(String(k.ci).slice(1))]; return f ? { dc: f.dc, attack: f.attack, name: "Фокусное" } : null; }
+  return c.casters[Number(k.ci)] || null;
+}
+/** Сколько осталось ресурса под это сотворение */
+function castResource(c, st, k) {
+  if (k.free) return { ok: true, text: "без траты ячейки (свиток, палочка, предмет)" };
+  if (k.src === "cantrip") return { ok: true, text: "чары — ячейка не нужна" };
+  if (k.src === "focus") { const left = c.focusPoints - (st.focusUsed || 0); return { ok: left > 0, text: `очко фокуса: осталось ${left} из ${c.focusPoints}` }; }
+  const cs = c.casters[Number(k.ci)];
+  const r = cs?.ranks.find((x) => x && x.rank === k.rank);
+  if (!r) return { ok: false, text: "нет такого круга" };
+  if (k.src === "prep") { const used = !!st.pcast?.[`${k.ci}:${k.rank}`]?.[k.i]; return { ok: !used, text: used ? "эта ячейка уже потрачена" : `ячейка ${k.rank} круга (подготовлено)` }; }
+  const left = (r.slots || 0) - (st.slotsUsed?.[`${k.ci}:${k.rank}`] || 0);
+  return { ok: left > 0, text: `ячейки ${k.rank} круга: осталось ${left} из ${r.slots || 0}` };
+}
+/** Формула лечения для круга и числа действий («Исцеление» в 2 действия: +8 за круг) */
+function healFormulaOf(e, rank, actions, L) {
+  if (!(e.t || []).includes("healing")) return null;
+  if (!e.dm?.length) {
+    // В данных нет формулы (как у «Возложения рук») — берём из текста: «regains 6 Hit Points», «Heightened (+1) … increases by 6»
+    const m = /regains (\d+d\d+(?:\s*\+\s*\d+)?|\d+) Hit Points/i.exec(e.d || "");
+    if (!m) return null;
+    const h = /Heightened \(\+(\d+)\)[^.]*?healing increases by (\d+d\d+|\d+)/i.exec(e.d || "");
+    const times = h ? Math.floor((rank - (e.l || 1)) / Number(h[1])) : 0;
+    const base = m[1].replace(/\s/g, "");
+    if (!times) return base;
+    if (/^\d+$/.test(base) && /^\d+$/.test(h[2])) return String(Number(base) + times * Number(h[2]));
+    return `${base}+${Array(times).fill(h[2]).join("+")}`;
+  }
+  const times = e.hi ? Math.floor((rank - e.l) / e.hi.i) : 0;
+  let f;
+  try { f = evalFormula(heighten(e.dm[0].f, e.hi?.d?.[0], times), L, { level: L, rank }); } catch { return null; }
+  if (/^heal$/i.test(e.n) && actions === 2) f += `+${8 * rank}`;
+  return f;
+}
+
+function renderCast() {
+  const k = ui.cast;
+  if (!k) return "";
+  const rec = activeRec(), c = activeChar();
+  if (!rec || !c) return "";
+  const e = castEntry(k);
+  const loading = refCache.get(k.name) === null;
+  const cs = castCaster(c, k);
+  // круг: для спонтанного — круги, где есть это заклинание
+  let rankRow = "";
+  if (k.src === "spont") {
+    const ranks = c.casters[Number(k.ci)].ranks.filter((r) => r && r.rank > 0 && (r.spells || []).includes(k.name));
+    if (ranks.length > 1) rankRow = `<div class="muted small">Круг</div><div class="chips">${ranks.map((r) => {
+      const left = (r.slots || 0) - (rec.st.slotsUsed?.[`${k.ci}:${r.rank}`] || 0);
+      return `<button class="chip ${k.rank === r.rank ? "on" : ""}" data-cast-r="${r.rank}" ${left > 0 ? "" : "disabled"}>${r.rank} круг · ${left}</button>`;
+    }).join("")}</div>`;
+  }
+  const rank = k.src === "cantrip" || k.src === "focus" ? Math.max(e?.l || 1, Math.ceil(c.level / 2)) : k.rank || e?.l || 1;
+  const acts = e ? spellActions(e) : null;
+  if (acts && (!k.actions || !acts.includes(k.actions))) k.actions = acts.length > 1 ? acts[Math.min(1, acts.length - 1)] : acts[0];
+  const notes = e ? actionNotes(e) : {};
+  const actRow = acts && acts.length > 1 ? `<div class="muted small">Сколько действий</div><div class="cast-acts">${acts.map((n) =>
+    `<button class="chip ${k.actions === n ? "on" : ""}" data-cast-a="${n}"><span class="act-g">${actionsGlyph(n)}</span> ${notes[n] ? esc(notes[n]) : `${n} д.`}</button>`).join("")}</div>` : "";
+  // цели
+  const ally = allyTargeted(e);
+  if (ally && !k.targets) k.targets = [rec.id];
+  const max = e ? castMaxTargets() : 1;
+  const people = Object.values(roster).filter((r) => r.sum && (isGM() || r.owner || canSee(r))).sort(byName);
+  const tgtRow = ally ? `<div class="muted small">${max > 1 ? `Цели (до ${max === 99 ? "всех в области" : max})` : "Цель"}${e?.tg ? ` · ${esc(e.tg)}` : ""}</div>
+    <div class="chips">${people.map((r) => `<button class="chip ${k.targets.includes(r.id) ? "on" : ""}" data-cast-t="${esc(r.id)}">${esc(r.name)} <span class="muted small">${esc(hpLabel(r))}</span></button>`).join("")}</div>` : "";
+  const heal = e && ally ? healFormulaOf(e, rank, k.actions, c.level) : null;
+  const res = castResource(c, rec.st, k);
+  const canFree = k.src !== "cantrip";
+  return `<button class="ref-backdrop" data-action="cast-cancel" aria-label="Закрыть"></button>
+    <div class="ref-sheet cast-sheet">
+      <div class="ref-head"><b>✦ ${esc(k.name)}${e?.rn ? ` / ${esc(e.rn)}` : ""}</b><button class="mini" data-action="cast-cancel">×</button></div>
+      <div class="ref-body">
+        ${loading ? `<p class="muted">Загружаю описание…</p>` : ""}
+        <div class="muted small">${esc(k.src === "cantrip" ? "Чары" : k.src === "focus" ? "Фокусное заклинание" : `${rank} круг`)}${cs ? ` · КС ${cs.dc} · атака ${fmtMod(cs.attack)}` : ""}${acts && acts.length === 1 ? ` · <span class="act-g">${actionsGlyph(acts[0])}</span>` : e?.a && !acts ? ` · ${esc(String(e.a))}` : ""}</div>
+        ${rankRow}${actRow}${tgtRow}
+        ${heal ? `<div class="pill">💚 Лечение ${esc(heal)}${k.targets?.length > 1 ? ` каждой цели (один бросок)` : ""}</div>` : ""}
+        <div class="small ${res.ok ? "muted" : "status"}">${esc(res.text)}</div>
+        ${canFree ? `<label class="small"><input type="checkbox" data-action="cast-free" ${k.free ? "checked" : ""}/> без траты ячейки (свиток, палочка)</label>` : ""}
+        <div class="row-actions"><button class="primary" data-action="cast-do" ${res.ok && (!ally || k.targets.length) ? "" : "disabled"}>✦ Сотворить${heal ? " и вылечить" : ""}</button>
+          <button data-action="cast-cancel">Отмена</button></div>
+      </div></div>`;
+}
+
+function doCast() {
+  const k = ui.cast, rec = activeRec(), c = activeChar();
+  if (!k || !rec || !c) return;
+  const e = castEntry(k);
+  const res = castResource(c, rec.st, k);
+  if (!res.ok) return notify(res.text, "WARNING");
+  const cs = castCaster(c, k);
+  const rank = k.src === "cantrip" || k.src === "focus" ? Math.max(e?.l || 1, Math.ceil(c.level / 2)) : k.rank || e?.l || 1;
+  const ally = allyTargeted(e);
+  const ids = ally ? (k.targets || []).filter((id) => roster[id]) : [];
+  const heal = e && ally ? healFormulaOf(e, rank, k.actions, c.level) : null;
+  const label = `${k.name}${e?.rn ? ` (${e.rn})` : ""}`;
+  oneWrite(() => {
+    if (!k.free) updateRec(rec.id, (s) => {
+      if (k.src === "prep") { s.pcast ||= {}; const key = `${k.ci}:${k.rank}`; const a = [...(s.pcast[key] || [])]; a[k.i] = true; s.pcast[key] = a; }
+      else if (k.src === "spont") { s.slotsUsed ||= {}; const key = `${k.ci}:${k.rank}`; s.slotsUsed[key] = (s.slotsUsed[key] || 0) + 1; }
+      else if (k.src === "focus") s.focusUsed = (s.focusUsed || 0) + 1;
+    }, `Сотворено «${label}»${k.src === "prep" || k.src === "spont" ? ` (${k.rank} круг)` : ""}`);
+  });
+  const what = [k.src === "cantrip" ? "чары" : k.src === "focus" ? "фокусное" : `${rank} круг`, k.actions ? actionsGlyph(k.actions) : "", k.free ? "без ячейки" : ""].filter(Boolean).join(", ");
+  const tnames = ids.map((id) => roster[id].name);
+  ui.cast = null;
+  if (heal && ids.length) {
+    ui.healT = ids;
+    castHeal(null, heal, label, `✨ ${rec.name} сотворяет «${label}» (${what}) → ${tnames.join(", ")}`);
+  } else {
+    sendRollFor(rec, `✨ ${rec.name} сотворяет «${label}» (${what})${tnames.length ? ` → ${tnames.join(", ")}` : ""}${cs ? ` · КС ${cs.dc}` : ""}`);
+    // урон и атака — в описании, сразу на нужном круге
+    if (e && (e.dm?.length || e.sv === "ac")) openRef({ name: k.name, kind: "spell", rank: k.src === "prep" || k.src === "spont" ? rank : undefined, dc: cs?.dc, atk: cs?.attack });
+    else render();
+  }
+}
+
+function castHeal(_, f, name, prefix) {
   const rec = activeRec();
   const ids = (ui.healT || [rec.id]).filter((id) => roster[id]);
   if (!ids.length) return notify("Выберите, кого лечить", "WARNING");
@@ -2208,7 +2377,7 @@ function castHeal(_, f, name) {
     }
   });
   logEvent("roll", `${rec.name}: ${name} — лечение ${r.total}`, { label: name, total: r.total, diceSum: luck.sum, diceExp: luck.exp }, rec);
-  sendRollFor(rec, `💚 ${rec.name}: «${name}» — лечение 🎲 ${f} = ${r.total} (${r.text}) · ${res.join("; ")}`, "SUCCESS");
+  sendRollFor(rec, `${prefix ? prefix + " — " : `💚 ${rec.name}: «${name}» — `}лечение 🎲 ${f} = ${r.total} (${r.text}) · ${res.join("; ")}`, "SUCCESS");
   ui.healT = null;
   render();
 }
@@ -2399,10 +2568,11 @@ function renderPrepared(c, cs, ci, st, rec) {
         <div class="prep-edit">${list.map((n, i) => `<input list="${dl}" data-pprep="${key}|${i}" value="${esc(n)}" placeholder="пустая ячейка" ${dis}>`).join("")}</div></div>`;
     }
     const rows = list.map((n, i) => {
-      if (r.rank === 0) return n ? refBtn(n, { kind: "spell", dc: cs.dc, atk: cs.attack }) : "";
+      if (r.rank === 0) return n ? `<span class="spell-cast">${refBtn(n, { kind: "spell", dc: cs.dc, atk: cs.attack })}<button class="mini" data-cast="cantrip|${ci}|0|0|${esc(n)}" ${dis} title="Сотворить">✦</button></span>` : "";
       const used = !!cast[i];
       return `<div class="pslot ${used ? "used" : ""}">${n ? refBtn(n, { kind: "spell", rank: r.rank, dc: cs.dc, atk: cs.attack }) : `<span class="muted small">— пусто —</span>`}
-        ${n ? `<button class="mini ${used ? "" : "on"}" data-pcast="${key}|${i}" ${dis} title="${used ? "Вернуть: заклинание снова готово" : "Сотворить: ячейка тратится"}">${used ? "↺" : "✦ Сотворить"}</button>` : ""}</div>`;
+        ${n ? (used ? `<button class="mini" data-pcast="${key}|${i}" ${dis} title="Вернуть: заклинание снова готово">↺</button>`
+          : `<button class="mini on" data-cast="prep|${ci}|${r.rank}|${i}|${esc(n)}" ${dis} title="Сотворить: выбрать действия и цели, ячейка тратится после подтверждения">✦ Сотворить</button>`) : ""}</div>`;
     }).join("");
     return `<div class="rank-row">${head}<div class="${r.rank === 0 ? "spells" : "pslots"}">${rows || `<span class="muted small">Ничего не подготовлено</span>`}</div></div>`;
   }).join("");
@@ -2435,7 +2605,7 @@ function renderSpells(c, e, rec) {
               ).join("")}</span>`
             : r.rank === 0 ? `<span class="muted small">∞</span>` : "";
         return `<div class="rank-row"><div class="rank-h"><b>${r.rank === 0 ? "Чары" : r.rank + " круг"}</b>${slots}</div>
-          <div class="spells">${list.map((s) => refBtn(s, { kind: "spell", rank: r.rank || undefined, dc: cs.dc, atk: cs.attack })).join("")}</div></div>`;
+          <div class="spells">${list.map((s) => `<span class="spell-cast">${refBtn(s, { kind: "spell", rank: r.rank || undefined, dc: cs.dc, atk: cs.attack })}<button class="mini" data-cast="${r.rank ? "spont" : "cantrip"}|${ci}|${r.rank}|0|${esc(s)}" title="Сотворить">✦</button></span>`).join("")}</div></div>`;
       })
       .join("");
     out.push(`<div class="card">
@@ -2453,9 +2623,9 @@ function renderSpells(c, e, rec) {
         `<button class="pip ${k < max - used ? "" : "used"}" data-focus="${k}" title="Очко фокуса"></button>`).join("")}</span></div>
       ${c.focus
         .map(
-          (f) => `<div class="wrow"><span class="muted">${esc(f.tradition)}</span>
+          (f, fi) => `<div class="wrow"><span class="muted">${esc(f.tradition)}</span>
             <button data-roll="Фокусное: атака" data-mod="${f.attack}">Атака ${fmtMod(f.attack)}</button><span class="pill">КС ${f.dc}</span></div>
-            <div class="spells">${[...f.cantrips, ...f.spells].map((s) => refBtn(s, { kind: "spell", dc: f.dc, atk: f.attack })).join("")}</div>`
+            <div class="spells">${[...f.cantrips.map((s) => [s, "cantrip"]), ...f.spells.map((s) => [s, "focus"])].map(([s, kind]) => `<span class="spell-cast">${refBtn(s, { kind: "spell", dc: f.dc, atk: f.attack })}<button class="mini" data-cast="${kind}|f${fi}|0|0|${esc(s)}" title="Сотворить${kind === "focus" ? " (тратит очко фокуса)" : ""}">✦</button></span>`).join("")}</div>`
         )
         .join("")}</div>`);
   }
@@ -3819,6 +3989,17 @@ app.addEventListener("click", (ev) => {
       s.slotsUsed[d.slot] = n < used ? n : n + 1;
     }, (s) => `Ячейки ${rank} круга (${caster?.name || "заклинатель"}): потрачено ${s.slotsUsed[d.slot]}/${total}`);
   }
+  if (d.cast) return openCast(d.cast);
+  if (d.castA) { ui.cast.actions = Number(d.castA); ui.cast.targets = (ui.cast.targets || []).slice(0, castMaxTargets()); return render(); }
+  if (d.castR) { ui.cast.rank = Number(d.castR); return render(); }
+  if (d.castT) {
+    const c0 = ui.cast, max = castMaxTargets();
+    let t = [...(c0.targets || [])];
+    if (t.includes(d.castT)) t = t.filter((x) => x !== d.castT);
+    else t = max === 1 ? [d.castT] : [...t, d.castT].slice(-max);
+    c0.targets = t;
+    return render();
+  }
   if (d.pcast) {
     const [key, i] = d.pcast.split("|");
     const [ci, rank] = key.split(":").map(Number);
@@ -3918,6 +4099,9 @@ app.addEventListener("click", (ev) => {
     }
     case "end-turn": return endTurn(d.rec);
     case "ref-close": ui.refStack = null; return render();
+    case "cast-cancel": ui.cast = null; return render();
+    case "cast-free": ui.cast.free = !ui.cast.free; return render();
+    case "cast-do": return doCast();
     case "imp-lang": localStorage.setItem("pf2-imp-lang", (localStorage.getItem("pf2-imp-lang") || "ru") === "ru" ? "en" : "ru"); return render();
     case "speed-open": ui.speedOpen = !ui.speedOpen; return render();
     case "speed-fx-add": {
