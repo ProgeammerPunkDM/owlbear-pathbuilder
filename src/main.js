@@ -460,7 +460,7 @@ function addCharacter(raw, pbId, carry, forceId) {
   if (!forceId) {
     // Тот же номер экспорта Pathbuilder, но другой персонаж — заводим нового, а не заменяем
     if (pbId && roster[id] && (roster[id].pbName || roster[id].name) !== c.name) id = `pb${pbId}-${Date.now().toString(36)}`;
-    // Новый номер экспорта (Pathbuilder выдаёт его при каждом экспорте), а персонаж с таким именем уже есть —
+    // Персонажа с этим номером ещё нет (или под номером теперь другой персонаж), а персонаж с таким именем уже есть —
     // спрашиваем, обновить его или добавить ещё одного, чтобы прокачка не плодила двойников
     if (pbId && !roster[id]) {
       const same = Object.values(roster).find((r) => (r.pbName || r.name) === c.name && canSee(r));
@@ -468,7 +468,7 @@ function addCharacter(raw, pbId, carry, forceId) {
         return askConfirm(
           `В комнате уже есть «${same.name}» (${same.level} ур.). Обновить его до ${c.level} ур. (прогресс и история сохранятся) или добавить ещё одного?`,
           "Обновить", () => addCharacter(build, pbId, carry, same.id),
-          "Добавить нового", () => addCharacter(build, pbId, carry, "pb" + pbId)
+          "Добавить нового", () => addCharacter(build, pbId, carry, roster["pb" + pbId] ? `pb${pbId}-${Date.now().toString(36)}` : "pb" + pbId)
         );
       }
     }
@@ -520,7 +520,7 @@ function addCharacter(raw, pbId, carry, forceId) {
   }
 }
 
-async function importById(input) {
+async function importById(input, forRec) {
   const id = extractPathbuilderId(input);
   if (!id) {
     ui.status = "Не нашёл ID. Вставьте ссылку вида pathbuilder2e.com/json.php?id=123456 или само число.";
@@ -528,9 +528,20 @@ async function importById(input) {
   }
   ui.busy = true; ui.status = "Загружаю…"; render();
   try {
-    const res = await fetch(`https://pathbuilder2e.com/json.php?id=${id}`);
+    const res = await fetch(`https://pathbuilder2e.com/json.php?id=${id}`, { cache: "no-store" });
     if (!res.ok) throw new Error("HTTP " + res.status);
-    addCharacter(await res.json(), id);
+    const raw = await res.json();
+    // Под одним номером Pathbuilder могут по очереди лежать разные персонажи (последний экспортированный).
+    // «⟳» обновляет только своего персонажа, иначе предупреждаем
+    if (forRec) {
+      const got = parseBuild(raw).name;
+      const want = forRec.pbName || forRec.name;
+      if (got === want) { addCharacter(raw, id, null, forRec.id); return; }
+      ui.status = `Под номером ${id} сейчас «${got}», а не «${want}». Откройте «${want}» в Pathbuilder, сделайте Export JSON и нажмите ⟳ ещё раз.`;
+      notify(ui.status, "WARNING");
+      return;
+    }
+    addCharacter(raw, id);
   } catch (err) {
     ui.status = `Не получилось скачать напрямую (${err.message}). Откройте ссылку в браузере, сохраните страницу как .json ` +
       `(или скопируйте весь текст) и загрузите файлом / вставьте ниже.`;
@@ -939,7 +950,7 @@ function renderChars() {
       <div class="char-tools">
         ${isGM() ? ownerSelect(rec) : ""}
         ${isGM() || rec.owner === ctx.playerId ? `<button class="mini" data-action="bury-ask" data-rec="${esc(rec.id)}" title="Похоронить: перенести на кладбище">⚰</button>` : ""}
-        ${rec.pbId && (isGM() || rec.createdBy === ctx.playerId) ? `<button class="mini" data-refresh="${esc(rec.pbId)}" title="Обновить из Pathbuilder (прогресс сохранится)">⟳</button>` : ""}
+        ${rec.pbId && (isGM() || rec.createdBy === ctx.playerId) ? `<button class="mini" data-refresh="${esc(rec.pbId)}" data-rec="${esc(rec.id)}" title="Обновить из Pathbuilder (прогресс сохранится)">⟳</button>` : ""}
         ${canDelete ? `<button class="mini" data-delete="${esc(rec.id)}" title="Удалить из комнаты">🗑</button>` : ""}
       </div></div>`;
   }).join("");
@@ -966,6 +977,7 @@ function renderChars() {
       <ol class="small muted howto">
         <li>В Pathbuilder: меню → <b>Export</b> → <b>Export JSON</b>.</li>
         <li>Скопируйте ссылку (или 6-значный ID) и вставьте сюда.</li>
+        <li>Если номер у персонажей одинаковый — под ним лежит <b>последний экспортированный</b>. Экспортируйте и загружайте по одному.</li>
       </ol>
       <div class="custom">
         <input id="pbId" placeholder="https://pathbuilder2e.com/json.php?id=123456"/>
@@ -4054,7 +4066,7 @@ app.addEventListener("click", (ev) => {
   }
   if (d.select) { setActive(d.select); ui.tab = "main"; return render(); }
   if (d.delete) return deleteChar(d.delete);
-  if (d.refresh) return importById(d.refresh);
+  if (d.refresh) return importById(d.refresh, roster[d.rec]);
   if (d.migrate) return migrateLegacy(d.migrate);
   if (d.libAdd) return addFromLibrary(d.libAdd);
   if (d.libDel) return deleteForever(d.libDel, ui.library?.items?.find((r) => r.id === d.libDel)?.name || "персонаж");
