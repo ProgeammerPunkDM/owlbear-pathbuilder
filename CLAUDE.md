@@ -15,6 +15,7 @@
 - `src/pathbuilder.js` — разбор экспорта Pathbuilder → вычисленный персонаж (`computeCharacter`).
 - Модули по классам/механикам: `barbarian.js`, `kineticist.js`, `commander.js`, `companions.js`,
   `shields.js` (щиты и штрафы брони), `bulk.js`, `heal.js`, `precision.js`, `conditions.js`, `combat.js`, `zone.js`.
+- `src/gear.js` — оружие, доспехи, щиты и деньги, добавленные в моде (`st.recv` с `own`, `st.wear`, `st.money`); таблица `public/ref/gear.json` (`scripts/build_gear.py`).
 - `src/cloud.js` — необязательный журнал в Supabase (`supabase.sql`).
 - `src/background.js` — фоновая страница Owlbear.
 - `public/ref/*.json` — справочник (шарды по первым трём буквам), собирается

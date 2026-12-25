@@ -116,24 +116,53 @@ export function computeCharacter(b) {
 
   let ac = num(b.acTotal?.acTotal, 0);
   if (!ac) ac = 10 + abil.dex + profBonus(P.unarmored);
+  // Доспех, надетый (или снятый) в моде, а не в Pathbuilder: КБ считаем сами
+  const wear = b.wear;
+  if (wear) {
+    const t = b.acTotal || {};
+    const misc = num(t.acTotal) ? Math.max(0, num(t.acTotal) - 10 - num(t.acProfBonus) - num(t.acAbilityBonus) - num(t.acItemBonus)) : 0;
+    ac = 10 + Math.min(abil.dex, wear.d ?? 99) + profBonus(P[wear.c || "unarmored"]) + num(wear.a) + num(wear.p) + misc;
+    // Руна стойкости: новая вместо той, что Pathbuilder уже учёл в спасбросках
+    const tier = (r) => (/resilient/i.test(r || "") ? (/major/i.test(r) ? 3 : /greater/i.test(r) ? 2 : 1) : 0);
+    const old = tier((b.armor || []).find((a) => a.worn && !a.recv && a.prof !== "shield")?.res);
+    for (const [k, en] of [["fortitude", "Fortitude"], ["reflex", "Reflex"], ["will", "Will"]]) {
+      const counted = [en, "Saving Throws", "All Saves"].some((n) => num(mods[n]?.["Item Bonus"]) > 0);
+      saves[k].value += num(wear.r) - (counted ? old : 0);
+    }
+  }
 
   const specOf = (rank) => {
     const sp = (b.specials || []).join("|");
     return /greater weapon specialization/i.test(sp) ? ({ 4: 4, 6: 6, 8: 8 }[rank] || 0)
       : /weapon specialization/i.test(sp) ? ({ 4: 2, 6: 3, 8: 4 }[rank] || 0) : 0;
   };
+  // Оружие, добавленное в моде: характеристика и урон — по признакам, владение — по категории и по названию
+  const isThief = [...(b.specials || []), ...(b.feats || []).map((f) => (Array.isArray(f) ? f[0] : f?.name))].some((s) => /^thief( racket)?$/i.test(String(s)));
+  const calcWeapon = (w) => {
+    const has = (t) => new RegExp(`(^|, )${t}`, "i").test(w.tr || "");
+    const ranged = num(w.rg) > 0, dexBetter = abil.dex > abil.str;
+    const ability = ranged ? (has("brutal") ? "str" : "dex") : has("finesse") && dexBetter ? "dex" : "str";
+    let rank = num(P[w.prof]);
+    for (const [k, r] of [["trained", 2], ["expert", 4], ["master", 6], ["legendary", 8]]) {
+      if ((b.specificProficiencies?.[k] || []).some((n) => String(n).toLowerCase() === String(w.name).toLowerCase())) rank = Math.max(rank, r);
+    }
+    const mod = !ranged ? (isThief && has("finesse") && dexBetter ? abil.dex : abil.str)
+      : has("thrown") ? abil.str : has("propulsive") ? (abil.str > 0 ? Math.floor(abil.str / 2) : abil.str) : 0;
+    return { ability, rank, attack: abil[ability], dmg: mod + (has("kickback") ? 1 : 0) + specOf(rank) };
+  };
   const weapons = (b.weapons || []).map((w) => {
     const dice = 1 + (STRIKING[w.str] || 0) + (w.increasedDice ? 1 : 0);
     // Оружие, переданное другим персонажем: атаку и урон считаем по характеристикам и владению получателя
-    const recv = w.recv ? { attack: abil[w.ab] ?? abil.str, dmg: (w.sd ? abil.str : 0) + specOf(num(P[w.prof])) } : null;
-    const attack = recv ? recv.attack + profBonus(P[w.prof]) + num(w.pot)
+    const calc = w.calc ? calcWeapon(w) : null;
+    const recv = calc || (w.recv ? { attack: abil[w.ab] ?? abil.str, dmg: (w.sd ? abil.str : 0) + specOf(num(P[w.prof])) } : null);
+    const attack = recv ? recv.attack + profBonus(calc ? calc.rank : P[w.prof]) + num(w.pot)
       : typeof w.attack === "number"
         ? w.attack
         : abil.str + profBonus(P[w.prof]) + num(w.pot);
     const dmgBonus = recv ? recv.dmg : num(w.damageBonus);
     // Какой характеристикой атакует оружие (в экспорте этого нет — выводим из бонуса атаки)
     const usedMod = attack - profBonus(P[w.prof]) - num(w.pot);
-    const ability = usedMod === abil.dex && abil.dex !== abil.str ? "dex" : "str";
+    const ability = calc ? calc.ability : usedMod === abil.dex && abil.dex !== abil.str ? "dex" : "str";
     const die = w.die || "d4";
     let damage = `${dice}${die}`;
     if (dmgBonus) damage += (dmgBonus > 0 ? "+" : "") + dmgBonus;
@@ -152,7 +181,8 @@ export function computeCharacter(b) {
       pot: num(w.pot),
       strTier: STRIKING[w.str] || 0,
       qty: num(w.qty, 1),
-      ...(w.recv ? { recv: true, from: w.from || "" } : {}),
+      ...(w.recv ? { recv: true, from: w.from || "", own: !!w.own } : {}),
+      ...(w.calc ? { traits: w.tr || "", ranged: !!w.rg } : {}),
     };
   });
 
@@ -257,7 +287,7 @@ export function computeCharacter(b) {
     classDC,
     weapons,
     armor: (b.armor || []).map((a) => ({
-      name: a.display || a.name, baseName: a.name, worn: !!a.worn, ...(a.recv ? { recv: true, from: a.from || "" } : {}), prof: a.prof || "", pot: num(a.pot),
+      name: a.display || a.name, baseName: a.name, worn: wear && a.prof !== "shield" ? (a.display || a.name) === wear.n : !!a.worn, pbWorn: !!a.worn && !a.recv, ...(a.recv ? { recv: true, from: a.from || "", own: !!a.own } : {}), prof: a.prof || "", pot: num(a.pot),
       // Всё, где Pathbuilder может указать руну (у щитов — руна укрепления)
       runeText: [a.display, a.res, a.pot, ...(Array.isArray(a.runes) ? a.runes : [])].filter((x) => x !== undefined && x !== null && x !== "" && x !== 0).map(String),
       res: a.res || "", runes: (Array.isArray(a.runes) ? a.runes : []).filter(Boolean).map(String),

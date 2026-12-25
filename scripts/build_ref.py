@@ -205,3 +205,6 @@ if os.path.exists(_ip):
     json.dump(_imp, open(_ip, "w"), ensure_ascii=False, separators=(",", ":"))
 print(f"перевод: {len(RU)} готово, {len(todo)} осталось")
 print(f"{count} записей, {len(entries)} файлов, {total / 1e6:.1f} МБ")
+
+import subprocess
+subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "build_gear.py"), SRC], check=True)  # gear.json

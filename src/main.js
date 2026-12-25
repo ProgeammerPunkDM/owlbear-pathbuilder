@@ -22,8 +22,9 @@ import {
   SETTINGS_KEY, SESSION_KEY, STATS_PREFIX, newId, COMBAT_KEY,
 } from "./shared.js";
 import { combatants, startTurnActions, condText } from "./combat.js";
-import { loadShields, COMMON as COMMON_SHIELDS, SHIELD_RU, RU_GRADE, shieldStats, shieldAcBonus, blockSplit, hasShieldBlock, detectShields, shieldKnown, speedPenalties } from "./shields.js";
+import { loadShields, shieldBase, COMMON as COMMON_SHIELDS, SHIELD_RU, RU_GRADE, shieldStats, shieldAcBonus, blockSplit, hasShieldBlock, detectShields, shieldKnown, speedPenalties } from "./shields.js";
 import { loadHeal, healFormula } from "./heal.js";
+import { loadGear, gearReady, findGear, makeWeapon, makeArmor, makeShield, wearOf, gearOptions, COINS, moneyChange } from "./gear.js";
 import { loadBulk, bulkSummary, fmtBulk } from "./bulk.js";
 import { companionsOf, KIND_RU as COMP_KIND_RU, familiarStats, parseAttacks, parseSkills } from "./companions.js";
 import { loadTactics, allTactics, tacticInfo, TAC_TRAIT_RU, TIER_RU, tierOpen, FREQ_RU, isCommander, prepMax, squadMax, folioOf } from "./commander.js";
@@ -88,14 +89,19 @@ function charOf(rec) {
   if (!b) return null;
   const gone = rec.st?.gone || {};
   const recv = rec.st?.recv || {};
-  const key = b.v + (rec.alias || "") + JSON.stringify(rec.fa || {}) + JSON.stringify(gone) + JSON.stringify(recv) + JSON.stringify(rec.st?.wqty || {});
+  const key = b.v + (rec.alias || "") + JSON.stringify(rec.fa || {}) + JSON.stringify(gone) + JSON.stringify(recv) + JSON.stringify(rec.st?.wqty || {}) + JSON.stringify([rec.st?.wear, rec.st?.money]);
   const hit = computed.get(rec.id);
   if (hit && hit.key === key) return hit.c;
   // Полученные от других персонажей оружие и доспехи — как будто они есть в билде
   const build = (recv.weapons?.length || recv.armor?.length)
     ? { ...b.build, weapons: [...(b.build.weapons || []), ...(recv.weapons || [])], armor: [...(b.build.armor || []), ...(recv.armor || [])] }
     : b.build;
-  let c = withoutGone(computeCharacter(withExtras(build, rec.fa)), gone, rec.st?.wqty);
+  const wear = rec.st?.wear;
+  const full = computeCharacter(withExtras(wear ? { ...build, wear } : build, rec.fa));
+  let c = withoutGone(full, gone, rec.st?.wqty);
+  // Как было в Pathbuilder: по этому доспеху и щиту он посчитал свою прибавку к скорости
+  c = { ...c, pbArmor: full.armor.filter((a) => !a.recv).map((a) => ({ ...a, worn: a.pbWorn })), pbMoney: b.build.money || {} };
+  if (rec.st?.money) c.money = rec.st.money;
   if (rec.alias) c = { ...c, name: rec.alias }; // имя, заданное в листе, важнее имени из Pathbuilder
   computed.set(rec.id, { key, c });
   return c;
@@ -168,7 +174,7 @@ function speedFinal(c, rec) {
   const b0 = base.speedBase ?? base.speed;
   // Pathbuilder уже вычел штрафы доспеха и щита из своей прибавки к скорости — убираем их,
   // оставляя только настоящие бонусы (черты, предметы); штрафы снаряжения мод считает сам ниже
-  const pbGear = speedPenalties(base, { inHand: true }).items.reduce((a, it) => a + it.v, 0);
+  const pbGear = speedPenalties({ ...base, armor: base.pbArmor || base.armor }, { inHand: true }).items.reduce((a, it) => a + it.v, 0);
   const bonus = (base.speedBonus || 0) - pbGear;
   if (bonus > 0) add("Черты и предметы (Pathbuilder)", bonus, "build");
   // Если Pathbuilder не прибавил +5 за Яростную поступь (варвар с 3 ур.) — прибавляем сами
@@ -446,6 +452,8 @@ function rollDamage(label, formula, extras = [], crit = false, opts = {}) {
 }
 
 // ---------- импорт ----------
+/** Пересчитать сводку (КБ, спасброски) для группы — после смены доспеха */
+function resum(rec) { const c = charOf(rec); if (c) rec.sum = summaryOf(c); }
 function summaryOf(c) {
   return {
     hpMax: c.hpMax, ac: c.ac, perception: c.perception.value, fort: c.saves.fortitude.value,
@@ -503,6 +511,7 @@ function addCharacter(raw, pbId, carry, forceId) {
     st: { ...st, hp: Math.min(c.hpMax, st.hp + (prev?.sum?.hpMax && c.hpMax > prev.sum.hpMax ? c.hpMax - prev.sum.hpMax : 0)) },
   };
   if (prev?.fa) rec.fa = prev.fa;
+  if (rec.st.wear) resum(rec); // доспех, надетый в моде, важнее доспеха из билда
   setActive(id);
   ui.tab = "main";
   ui.status = "";
@@ -2427,7 +2436,7 @@ function renderRefSheet() {
 }
 
 // ---------- оружие и признаки ----------
-const weaponTraits = (rec, w) => rec?.st?.wt?.[w.baseName] ?? defaultTraits(w.baseName);
+const weaponTraits = (rec, w) => rec?.st?.wt?.[w.baseName] ?? (w.traits || defaultTraits(w.baseName));
 const wkey = (rec, i) => `${rec.id}:${i}`;
 const DTYPE = { S: "рубящий", P: "колющий", B: "дробящий" };
 const dtypeRu = (t) => DTYPE[String(t).toUpperCase()] || t;
@@ -2750,7 +2759,114 @@ function invAdd(id) {
   const c = charOf(rec);
   const item = c && gearList(c, rec).find((x) => x.name.toLowerCase() === name.toLowerCase());
   if (item) return invChange(id, item.name, q);
+  if (findGear(name)) return gearAdd(id, name, q, 0, 0); // оружие, доспех или щит — сразу с характеристиками
   updateRec(id, (s) => { s.inv ||= {}; s.inv[name] = { b: null, q, x: 1 }; }, `Снаряжение: добавлено ${name} ×${q}`, { item: name, d: q });
+}
+
+/** Добавить оружие, доспех или щит из справочника: характеристики и бонусы считаются сами */
+function gearAdd(id, text, qty, pot, grade) {
+  const rec = roster[id], c = charOf(rec);
+  if (!c || !canEditConds(rec)) return;
+  if (!gearReady()) return notify("Справочник снаряжения ещё загружается, попробуйте через пару секунд", "WARNING");
+  const g = findGear(text);
+  if (!g) return notify(`Не нашёл «${text}». Выберите название из подсказок`, "WARNING");
+  if (g.kind === "w") {
+    const w = makeWeapon(g, pot, grade, qty);
+    return updateRec(id, (s) => {
+      const l = [...(s.recv?.weapons || [])], i = l.findIndex((x) => x.own && x.display === w.display);
+      if (i >= 0) l[i] = { ...l[i], qty: (l[i].qty || 1) + qty }; else l.push(w);
+      s.recv = { ...s.recv, weapons: l };
+    }, `Добавлено оружие: ${w.display}${qty > 1 ? " ×" + qty : ""}`);
+  }
+  const a = g.kind === "a" ? makeArmor(g, pot, grade) : makeShield(g);
+  if (c.armor.some((x) => x.name === a.display)) return notify(`«${a.display}» уже есть в инвентаре`, "WARNING");
+  updateRec(id, (s) => {
+    s.recv = { ...s.recv, armor: [...(s.recv?.armor || []), a] };
+    if (g.kind === "s") { s.shield = { ...s.shield, pick: a.name, dmg: 0, raised: false }; delete s.shield.cfg; delete s.shield.rune; }
+  }, `Добавлено: ${a.display}`);
+  if (g.kind === "a") notify(`«${a.display}» добавлен. Нажмите «Надеть», чтобы пересчитать КБ`, "SUCCESS");
+}
+
+/** Удалить оружие, доспех или щит, добавленные вручную или полученные от другого */
+function recvDelete(id, kind, name) {
+  updateRec(id, (s, r) => {
+    const l = [...(s.recv?.[kind] || [])], i = l.findIndex((x) => (x.display || x.name) === name);
+    if (i < 0) return;
+    const [gone] = l.splice(i, 1);
+    s.recv = { ...s.recv, [kind]: l };
+    if (kind === "armor") dropArmor(s, r, gone);
+  }, `Убрано: ${name}`);
+}
+/** Вещи больше нет: снять доспех, убрать выбор щита */
+function dropArmor(s, r, raw) {
+  if (s.wear?.n === (raw.display || raw.name)) { delete s.wear; resum(r); }
+  if (s.shield?.pick === raw.name) s.shield = undefined;
+  if (!s.shield) delete s.shield;
+}
+
+/** Надеть доспех (on) или снять его; КБ и спасброски пересчитываются */
+function wearArmor(id, name, on) {
+  const rec = roster[id], c = charOf(rec);
+  const a = c?.armor.find((x) => x.name === name);
+  if (!a) return;
+  let wear = { n: null, c: "unarmored", a: 0, d: null, p: 0, r: 0 };
+  if (on && a.pbWorn) wear = null; // этот доспех надет и в Pathbuilder — берём его КБ
+  else if (on) {
+    wear = wearOf(a);
+    if (!wear) return notify(gearReady() ? `Не нашёл характеристики доспеха «${name}»` : "Справочник снаряжения ещё загружается", "WARNING");
+  }
+  updateRec(id, (s, r) => { if (wear) s.wear = wear; else delete s.wear; resum(r); },
+    (s, r) => `${on ? "Надет" : "Снят"} доспех: ${name} (КБ ${r.sum.ac})`);
+}
+
+// ---------- деньги ----------
+const coinSign = (action) => (action === "money-add" ? 1 : -1);
+const moneyText = (m) => COINS.filter(([k]) => Number(m?.[k])).map(([k, ru]) => `${m[k]} ${ru}`).join(" ") || "0 зм";
+function moneyOp(id, sign) {
+  const rec = roster[id], c = charOf(rec);
+  const n = Math.floor(Number(document.getElementById("mAmt")?.value));
+  const coin = document.getElementById("mCoin")?.value || "gp";
+  if (!c || !(n > 0)) return notify("Впишите, сколько монет", "WARNING");
+  const next = moneyChange(c.money, coin, sign * n);
+  if (!next) return notify(`Не хватает денег: есть ${moneyText(c.money)}`, "WARNING");
+  const ru = COINS.find(([k]) => k === coin)[1];
+  updateRec(id, (s) => { s.money = next; }, `Деньги: ${sign > 0 ? "+" : "−"}${n} ${ru}, стало ${moneyText(next)}`);
+}
+function moneySave(id) {
+  const next = Object.fromEntries(COINS.map(([k]) => [k, Math.max(0, Math.floor(Number(document.getElementById("m-" + k)?.value) || 0))]));
+  ui.moneyEdit = null;
+  updateRec(id, (s) => { s.money = next; }, `Деньги: ${moneyText(next)}`);
+}
+function renderMoney(c, rec) {
+  const can = canEditConds(rec), rid = esc(rec.id), edit = can && ui.moneyEdit === rec.id;
+  const pills = COINS.map(([k, ru]) => (edit
+    ? `<label class="pill"><input id="m-${k}" type="number" min="0" class="qty" value="${Number(c.money[k]) || 0}"/> ${ru}</label>`
+    : `<span class="pill">${Number(c.money[k]) || 0} ${ru}</span>`)).join(" ");
+  const same = COINS.every(([k]) => (Number(c.money[k]) || 0) === (Number(c.pbMoney?.[k]) || 0));
+  return `<div class="card"><div class="title-row"><div class="wname">Деньги</div>
+      ${!can ? "" : edit ? `<span><button class="mini on" data-action="money-save" data-rec="${rid}">Сохранить</button> <button class="mini" data-action="money-edit" data-rec="${rid}">✕</button></span>`
+        : `<button class="mini" data-action="money-edit" data-rec="${rid}" title="Вписать точные суммы">✎</button>`}</div>
+    <div class="pills">${pills}</div>
+    ${can && !edit ? `<div class="custom money-op"><input id="mAmt" type="number" min="1" placeholder="Сколько" class="qty"/>
+      <select id="mCoin">${COINS.map(([k, ru]) => `<option value="${k}" ${(ui.moneyCoin || "gp") === k ? "selected" : ""}>${ru}</option>`).join("")}</select>
+      <button data-action="money-add" data-rec="${rid}">+ Получить</button><button data-action="money-sub" data-rec="${rid}">− Потратить</button></div>` : ""}
+    ${rec.st.money && !same ? `<div class="muted small">В Pathbuilder: ${esc(moneyText(c.pbMoney))}. Мод хранит свою сумму, обновление билда её не меняет.
+      ${can ? `<button class="mini" data-action="money-reset" data-rec="${rid}">Взять из Pathbuilder</button>` : ""}</div>` : ""}</div>`;
+}
+
+/** Форма «Добавить оружие, доспех или щит» */
+function renderGearAdd(rec) {
+  if (!canEditConds(rec)) return "";
+  loadGear(() => { try { render(); } catch { /* интерфейс ещё не готов */ } });
+  const rid = esc(rec.id);
+  return `<div class="card gear-add"><div class="wname">Добавить оружие, доспех или щит</div>
+    <div class="custom"><input id="gearName" list="gearList" autocomplete="off" placeholder="Longsword, Chain Mail, Стальной щит…"/>
+      <input id="gearQty" type="number" min="1" value="1" class="qty" title="Количество (для оружия)"/></div>
+    <datalist id="gearList">${gearOptions().map(([n, l]) => `<option value="${esc(n)}">${esc(l)}</option>`).join("")}</datalist>
+    <div class="custom"><select id="gearPot" title="Руна мощи (для щита не нужна)"><option value="0">Без мощи</option><option value="1">+1</option><option value="2">+2</option><option value="3">+3</option></select>
+      <select id="gearGrade" title="Оружие: разящая руна (кости урона). Доспех: руна стойкости (спасброски)"><option value="0">Без разящей / стойкости</option><option value="1">Обычная</option><option value="2">Большая (greater)</option><option value="3">Высшая (major)</option></select>
+      <button data-action="gear-add" data-rec="${rid}">Добавить</button></div>
+    <div class="muted small">Атака, урон, признаки и КБ посчитаются сами. Можно вписать сразу с рунами: «+1 Striking Longsword», «Steel Shield (Minor Reinforcing)».</div></div>`;
 }
 
 /** Передать вещь другому персонажу: у отдающего убывает, у получателя прибавляется — одной записью */
@@ -2800,7 +2916,7 @@ function giveItem(fromId, kind, name) {
         } else if (n >= total) s.gone = { ...s.gone, weapon: [...new Set([...(s.gone?.weapon || []), name])] };
         else s.wqty = { ...s.wqty, [name]: total - n };
       }, `Передано ${to.name}: ${label}`);
-      const gift = { ...raw, qty: n, recv: 1, from: from.name, ab: w.ability || "str",
+      const gift = { ...raw, qty: n, recv: 1, own: undefined, from: from.name, ab: w.ability || "str",
         sd: raw.sd ?? (w.recv ? false : giverStr > 0 && w.dmgBonus >= giverStr), attack: undefined, damageBonus: undefined };
       updateRec(toId, (s) => { s.recv = { ...s.recv, weapons: [...(s.recv?.weapons || []), gift] }; }, `Получено от ${from.name}: ${label}`);
       ok = true;
@@ -2810,11 +2926,12 @@ function giveItem(fromId, kind, name) {
       const raw = a.recv ? (from.st.recv?.armor || []).find((x) => (x.display || x.name) === name)
         : (b.armor || []).find((x) => (x.display || x.name) === name);
       if (!raw) return;
-      updateRec(fromId, (s) => {
+      updateRec(fromId, (s, r) => {
+        dropArmor(s, r, raw);
         if (a.recv) s.recv = { ...s.recv, armor: (s.recv?.armor || []).filter((x) => (x.display || x.name) !== name) };
         else s.gone = { ...s.gone, armor: [...new Set([...(s.gone?.armor || []), name])] };
       }, `Передано ${to.name}: ${name}`);
-      updateRec(toId, (s) => { s.recv = { ...s.recv, armor: [...(s.recv?.armor || []), { ...raw, worn: false, recv: 1, from: from.name }] }; }, `Получено от ${from.name}: ${name}`);
+      updateRec(toId, (s) => { s.recv = { ...s.recv, armor: [...(s.recv?.armor || []), { ...raw, worn: false, recv: 1, own: undefined, from: from.name }] }; }, `Получено от ${from.name}: ${name}`);
       ok = true;
     }
   });
@@ -2881,11 +2998,14 @@ function renderArmorBlock(c, rec) {
     return `<div class="feat armor-row">
       <div class="title-row"><div>${refBtn(a.baseName, { kind: "item", label: (shield ? "🛡 " : "") + a.name })}
         <span class="muted small">· ${esc(ARMOR_PROF[a.prof] || a.prof || (shield ? "щит" : "доспех"))}${a.worn ? " · надет" : ""}</span></div>
-        <span>${giveBtn(rec, "armor", a.name)}${canEditConds(rec) && !a.recv ? `<button class="mini" data-gone="armor|${esc(a.name)}" data-rec="${esc(rec.id)}" title="Убрать (можно вернуть внизу вкладки)">×</button>` : ""}</span></div>
-      ${a.recv ? `<div class="muted small">получено от ${esc(a.from)} — чтобы надеть, обновите доспех в Pathbuilder (КБ считает он)</div>` : ""}
+        <span>${giveBtn(rec, "armor", a.name)}${canEditConds(rec) && a.recv ? `<button class="mini" data-recv-del="armor|${esc(a.name)}" data-rec="${esc(rec.id)}" title="Удалить">×</button>` : ""}${canEditConds(rec) && !a.recv ? `<button class="mini" data-gone="armor|${esc(a.name)}" data-rec="${esc(rec.id)}" title="Убрать (можно вернуть внизу вкладки)">×</button>` : ""}</span></div>
+      ${a.recv ? `<div class="muted small">${a.own ? "добавлено в моде" : `получено от ${esc(a.from)}`}</div>` : ""}
+      ${canEditConds(rec) ? (shield
+        ? (sh?.name === shieldBase(a.baseName) ? `<div class="small ok">✓ используется</div>` : `<button class="mini" data-sh-pick="${esc(shieldBase(a.baseName) || a.baseName)}" data-rec="${esc(rec.id)}">Взять этот щит</button>`)
+        : `<button class="mini ${a.worn ? "on" : ""}" data-wear="${a.worn ? 0 : 1}|${esc(a.name)}" data-rec="${esc(rec.id)}" title="КБ, спасброски и скорость пересчитаются">${a.worn ? "Снять" : "Надеть"}</button>`) : ""}
       ${giveRow(rec, "armor", a.name, 1)}
-      <div class="small">${bits.length ? esc(bits.join(" · ")) : `<span class="muted">рун в экспорте нет</span>`}</div>
-      <details class="raw"><summary class="muted small">данные экспорта</summary><code>${esc(a.raw)}</code></details>
+      <div class="small">${bits.length ? esc(bits.join(" · ")) : `<span class="muted">рун нет</span>`}</div>
+      <details class="raw" ${a.recv ? "hidden" : ""}><summary class="muted small">данные экспорта</summary><code>${esc(a.raw)}</code></details>
     </div>`;
   });
   // Щит, найденный не в доспехах (в снаряжении или оружии)
@@ -2900,7 +3020,7 @@ function renderArmorBlock(c, rec) {
   return `<div class="card"><div class="wname">Доспехи и щиты</div>
     ${rows.join("") || `<span class="muted small">В экспорте нет доспехов</span>`}
     ${shieldInfo}
-    <div class="muted small">КБ доспеха (с рунами) уже посчитан Pathbuilder: ${charOf(rec).ac} (без поднятого щита и состояний).</div>
+    <div class="muted small">КБ ${charOf(rec).ac} (без поднятого щита и состояний) — ${rec.st.wear ? (rec.st.wear.n ? `посчитан модом по доспеху «${esc(rec.st.wear.n)}»` : "посчитан модом без доспеха") : "из Pathbuilder"}.</div>
   </div>`;
 }
 
@@ -2910,9 +3030,9 @@ function renderWeaponsGear(c, rec) {
   if (!ws.length) return "";
   const can = canEditConds(rec), rid = esc(rec.id);
   return `<div class="card"><div class="wname">Оружие</div>${ws.map((w) => `<div class="feat inv"><span class="lvl">${w.qty || 1}×</span>
-    ${refBtn(w.baseName || w.name, { kind: "item", label: w.name })}${w.recv ? ` <span class="pill small" title="Атака и урон пересчитаны по вашим характеристикам и владению">от ${esc(w.from)}</span>` : ""}<span class="sp"></span>
+    ${refBtn(w.baseName || w.name, { kind: "item", label: w.name })}${w.recv ? ` <span class="pill small" title="Атака и урон пересчитаны по вашим характеристикам и владению">${w.own ? "добавлено" : `от ${esc(w.from)}`}</span>` : ""}<span class="sp"></span>
     ${giveBtn(rec, w.recv ? "rweapon" : "weapon", w.name)}
-    ${can && !w.recv ? `<button class="mini" data-gone="weapon|${esc(w.name)}" data-rec="${rid}" title="Убрать оружие (пропадёт из атак; можно вернуть внизу вкладки)">×</button>` : ""}</div>${giveRow(rec, w.recv ? "rweapon" : "weapon", w.name, w.qty || 1)}`).join("")}</div>`;
+    ${can && w.recv ? `<button class="mini" data-recv-del="weapons|${esc(w.name)}" data-rec="${rid}" title="Удалить">×</button>` : ""}${can && !w.recv ? `<button class="mini" data-gone="weapon|${esc(w.name)}" data-rec="${rid}" title="Убрать оружие (пропадёт из атак; можно вернуть внизу вкладки)">×</button>` : ""}</div>${giveRow(rec, w.recv ? "rweapon" : "weapon", w.name, w.qty || 1)}`).join("")}</div>`;
 }
 
 /** Убранные вещи — с возможностью вернуть */
@@ -2924,14 +3044,10 @@ function renderGone(rec) {
   return `<div class="card"><div class="wname">Убрано <span class="muted small">${rows.length}</span></div>
     ${rows.map(([k, n]) => `<div class="feat inv dim">${esc(n)} <span class="muted small">${GONE_RU[k]}</span><span class="sp"></span>
       ${can ? `<button class="mini" data-gone="${k}|${esc(n)}" data-gone-back="1" data-rec="${rid}">Вернуть</button>` : ""}</div>`).join("")}
-    <div class="muted small">Убранное не учитывается в атаках, нагрузке и щите. КБ надетого доспеха берётся из Pathbuilder и сам не меняется — если сняли доспех, обновите билд или учтите это вручную.</div></div>`;
+    <div class="muted small">Убранное не учитывается в атаках, нагрузке и щите. КБ доспеха из Pathbuilder при этом не меняется: чтобы сменить доспех, нажмите «Надеть» у другого или сначала «Снять».</div></div>`;
 }
 
 function renderGear(c, rec) {
-  const m = c.money;
-  const money = ["pp", "gp", "sp", "cp"]
-    .map((k, i) => `<span class="pill">${m[k] || 0} ${["пм", "зм", "см", "мм"][i]}</span>`)
-    .join(" ");
   const can = canEditConds(rec);
   const rid = esc(rec.id);
   const list = gearList(c, rec);
@@ -2956,8 +3072,9 @@ function renderGear(c, rec) {
     ? `<div class="custom"><input id="invName" placeholder="Новый предмет, напр. Healing Potion (Minor)"/>
         <input id="invQty" type="number" min="1" value="1" class="qty"/><button data-action="inv-add" data-rec="${rid}">Добавить</button></div>`
     : "";
-  return `<div class="card"><div class="pills">${money}</div></div>
+  return `${renderMoney(c, rec)}
     ${renderBulk(c, rec)}
+    ${renderGearAdd(rec)}
     ${renderArmorBlock(c, rec)}
     <div class="card"><div class="wname">Расходники</div>
       ${cons.map((it) => row(it, true)).join("") || `<span class="muted small">Зелий, свитков, боеприпасов и т. п. нет</span>`}
@@ -3939,6 +4056,8 @@ app.addEventListener("click", (ev) => {
       `Свой бонус к урону ${name}: убран`);
   }
   if (d.invD) return invChange(d.rec, d.inv, Number(d.invD), !!d.use);
+  if (d.recvDel) { const i = d.recvDel.indexOf("|"); return recvDelete(d.rec, d.recvDel.slice(0, i), d.recvDel.slice(i + 1)); }
+  if (d.wear) { const i = d.wear.indexOf("|"); return wearArmor(d.rec, d.wear.slice(i + 1), d.wear.slice(0, i) === "1"); }
   if (d.invDel) return invDelete(d.rec, d.invDel);
   if (d.give) { const i = d.give.indexOf("|"); ui.give = { rec: d.rec, kind: d.give.slice(0, i), name: d.give.slice(i + 1) }; return render(); }
   if (d.gone) { const i = d.gone.indexOf("|"); return goneToggle(d.rec, d.gone.slice(0, i), d.gone.slice(i + 1), !!d.goneBack); }
@@ -3970,7 +4089,7 @@ app.addEventListener("click", (ev) => {
       `Руна укрепления щита: ${d.shRune ? (d.shRune === "none" ? "нет" : RU_GRADE[d.shRune]) : "по билду"}`);
   }
   if (d.shPick) {
-    return updateRec(d.rec, (s) => { s.shield = { ...s.shield, pick: d.shPick, dmg: 0 }; delete s.shield.cfg; }, `Щит: ${d.shPick}`);
+    return updateRec(d.rec, (s) => { s.shield = { ...s.shield, pick: d.shPick, dmg: 0 }; delete s.shield.cfg; delete s.shield.rune; }, `Щит: ${d.shPick}`);
   }
   if (d.rageInst) {
     const cur = roster[d.rec]?.st?.instinct;
@@ -4264,6 +4383,14 @@ app.addEventListener("click", (ev) => {
     case "report-close": ui.report = null; return render();
     case "report-copy": return copyReport();
     case "inv-add": return invAdd(d.rec);
+    case "gear-add": {
+      const v = (k) => document.getElementById(k)?.value;
+      return gearAdd(d.rec, String(v("gearName") || "").trim(), Math.max(1, parseInt(v("gearQty"), 10) || 1), Number(v("gearPot")) || 0, Number(v("gearGrade")) || 0);
+    }
+    case "money-edit": ui.moneyEdit = ui.moneyEdit === d.rec ? null : d.rec; return render();
+    case "money-save": return moneySave(d.rec);
+    case "money-add": case "money-sub": ui.moneyCoin = document.getElementById("mCoin")?.value; return moneyOp(d.rec, coinSign(d.action));
+    case "money-reset": return updateRec(d.rec, (s) => { delete s.money; }, "Деньги: взяты из Pathbuilder");
     case "give-do": return giveItem(d.rec, d.kind, d.name);
     case "give-cancel": ui.give = null; return render();
     case "rename": ui.rename = activeRec()?.id; render(); return document.getElementById("renameInput")?.select();

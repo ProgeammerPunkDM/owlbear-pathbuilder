@@ -53,7 +53,7 @@ export const rageSelfDamage = (c, instinct) => INSTINCTS[instinct]?.self?.[tier(
 
 const RANGED = /bow|crossbow|sling|blowgun|dart|shuriken|javelin|bola|musket|pistol|arquebus|rifle|firearm|blunderbuss|pepperbox|harmona|lancer|dueling pistol/i;
 export const isRangedWeapon = (w, traits) =>
-  RANGED.test(w.baseName || w.name) || /\b(reload|volley|propulsive)\b/i.test(traits || "");
+  typeof w.ranged === "boolean" ? w.ranged : RANGED.test(w.baseName || w.name) || /\b(reload|volley|propulsive)\b/i.test(traits || "");
 
 /** Особенности класса, которые работают в ярости */
 export function rageFeatures(c, instinct) {

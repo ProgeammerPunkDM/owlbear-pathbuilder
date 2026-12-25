@@ -33,6 +33,8 @@ const find = (name) => {
   const s = String(name).replace(/^\+\d+\s*/, "");
   return table[normName(s)] || table[normName(s.replace(/\s*\([^)]*\)\s*/g, " "))] || null;
 };
+/** Название щита в справочнике */
+export const shieldBase = (name) => find(name)?.[0] || null;
 export const shieldKnown = (name) => !!find(name);
 
 function reinforcing(strings) {
@@ -51,10 +53,10 @@ const candidates = (c) => [
 ].filter(Boolean).map(String);
 
 /** Строки, где может быть указана руна укрепления */
-const runeStrings = (c) => [
-  ...candidates(c),
-  ...(c.armor || []).flatMap((a) => (a.prof === "shield" || find(a.baseName) ? (a.runeText || []).map((t) => (/reinforcing/i.test(t) ? t : `reinforcing ${t}`)) : [])),
-  ...(c.weapons || []).filter((w) => find(w.baseName)).flatMap((w) => (w.runes || []).map((t) => `reinforcing ${t}`)),
+const runeStrings = (c, name) => [
+  ...candidates(c).filter((s) => !find(s) || find(s)[0] === name), // руна другого щита не считается
+  ...(c.armor || []).filter((a) => !find(a.baseName) || find(a.baseName)[0] === name).flatMap((a) => (a.prof === "shield" || find(a.baseName) ? (a.runeText || []).map((t) => (/reinforcing/i.test(t) ? t : `reinforcing ${t}`)) : [])),
+  ...(c.weapons || []).filter((w) => find(w.baseName)?.[0] === name).flatMap((w) => (w.runes || []).map((t) => `reinforcing ${t}`)),
 ];
 
 /** Щиты, найденные в билде */
@@ -71,8 +73,8 @@ export function shieldStats(c, st) {
   let [n, ac, h, hp, bt, sp = 0] = row || [name || "Щит", c.shield || 2, 0, 0, 0, 0];
   // У щитов нет руны мощи — число в «pot» у щита считаем степенью руны укрепления
   const GRADES = Object.keys(REINFORCING);
-  const potShield = (c.armor || []).find((a) => a.pot > 0 && a.pot <= 6 && (a.prof === "shield" || find(a.baseName)));
-  const auto = row ? reinforcing(runeStrings(c)) || (potShield ? GRADES[potShield.pot - 1] : null) : null;
+  const potShield = (c.armor || []).find((a) => a.pot > 0 && a.pot <= 6 && (find(a.baseName) ? find(a.baseName)[0] === row?.[0] : a.prof === "shield"));
+  const auto = row ? reinforcing(runeStrings(c, row[0])) || (potShield ? GRADES[potShield.pot - 1] : null) : null;
   const g = st?.rune === "none" ? null : st?.rune && REINFORCING[st.rune] ? st.rune : auto;
   if (g) {
     const [dh, dhp, dbt, mh, mhp, mbt] = REINFORCING[g];
