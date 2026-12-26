@@ -96,3 +96,41 @@ export function newId() {
 // ---------- бой и подписи на токенах ----------
 export const COMBAT_KEY = `${NS}/combat`; // { id, round, turn, npcs: [{ id, name, init, hidden }] }
 export const LABEL_KEY = `${NS}/condlabel`; // метка подписи состояний на токене: { of: tokenId }
+
+// ---------- место в комнате ----------
+// Owlbear хранит не больше 16 КБ метаданных на комнату — на все расширения сразу
+export const ROOM_LIMIT = 16 * 1024;
+export const byteSize = (v) => new TextEncoder().encode(JSON.stringify(v ?? {})).length;
+/** Метаданные после записи update (undefined — ключ удалён) */
+export function mergedMeta(meta, update) {
+  const out = { ...meta, ...update };
+  for (const k of Object.keys(out)) if (out[k] === undefined) delete out[k];
+  return out;
+}
+const STAT_FIELDS = ["n", "sum", "n20", "n1", "ds", "de"];
+/**
+ * Уборка счётчиков удачи: каждое открытое окно расширения пишет свой счётчик, и они копятся.
+ * Складывает их в один на персонажа; счётчики прошлой сессии сохраняет одним (для «вернуть сессию»),
+ * более старые удаляет. canMerge(ключ) — можно ли трогать счётчик (окно им сейчас не пользуется);
+ * hard — места нет: прошлые сессии удалить совсем.
+ */
+export function statsCleanup(meta, canMerge = () => true, hard = false) {
+  const n = meta?.[SESSION_KEY]?.n || 1;
+  const update = {}, groups = {};
+  for (const [k, v] of Object.entries(meta || {})) {
+    if (!k.startsWith(STATS_PREFIX) || !v) continue;
+    const id = k.slice(STATS_PREFIX.length).split("~")[0];
+    if (v.s === n) (groups[STATS_PREFIX + id] ||= []).push([k, v]);
+    else if (v.s === n - 1 && !hard) (groups[`${STATS_PREFIX}${id}~prev`] ||= []).push([k, v]);
+    else update[k] = undefined;
+  }
+  for (const [target, all] of Object.entries(groups)) {
+    const list = all.filter(([k]) => k === target || canMerge(k));
+    if (list.length < 2) continue;
+    const sum = { s: list[0][1].s };
+    for (const f of STAT_FIELDS) sum[f] = list.reduce((a, [, v]) => a + (v[f] || 0), 0);
+    for (const [k] of list) update[k] ??= undefined; // не затирая уже сложенный счётчик на общем ключе
+    update[target] = sum;
+  }
+  return update;
+}

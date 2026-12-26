@@ -1,7 +1,7 @@
 // Фоновая часть: меню токенов, раздача и получение полных листов персонажей.
 import OBR, { buildLabel } from "@owlbear-rodeo/sdk";
 import {
-  NS, LINK_KEY, BASE, ROLL_CHANNEL, BUILD_REQ, BUILD_RES, getActive, getBuild, setBuild, rosterFrom, pack, unpack, SETTINGS_KEY,
+  NS, LINK_KEY, BASE, ROLL_CHANNEL, BUILD_REQ, BUILD_RES, getActive, getBuild, setBuild, rosterFrom, pack, unpack, SETTINGS_KEY, STATS_PREFIX, statsCleanup,
   COMBAT_KEY, LABEL_KEY,
 } from "./shared.js";
 import { combatants, condText } from "./combat.js";
@@ -46,7 +46,31 @@ async function fetchBuild(id, rec) {
   OBR.broadcast.sendMessage(BUILD_REQ, { id, v: rec.v }, { destination: "REMOTE" });
 }
 
+// ---- уборка счётчиков удачи, накопленных закрытыми окнами (ведёт ГМ): место в комнате ограничено 16 КБ ----
+const IDLE = 120000; // счётчик не менялся 2 минуты — окно, скорее всего, закрыто или простаивает
+const statSeen = new Map(); // ключ -> { v: JSON, t: когда изменился }
+function watchStats(meta) {
+  const now = Date.now();
+  for (const [k, v] of Object.entries(meta || {})) {
+    if (!k.startsWith(STATS_PREFIX) || !v) continue;
+    const j = JSON.stringify(v);
+    if (statSeen.get(k)?.v !== j) statSeen.set(k, { v: j, t: now });
+  }
+}
+async function tidyStats() {
+  if (me.role !== "GM") return;
+  try {
+    const meta = await OBR.room.getMetadata();
+    watchStats(meta);
+    const update = statsCleanup(meta, (k) => Date.now() - (statSeen.get(k)?.t ?? Date.now()) > IDLE);
+    if (Object.keys(update).length) await OBR.room.setMetadata(update);
+  } catch (e) {
+    console.warn("PF2: уборка счётчиков", e);
+  }
+}
+
 function onRoster(meta) {
+  watchStats(meta);
   configure(meta?.[SETTINGS_KEY]?.cloud);
   roster = rosterFrom(meta);
   settings = meta?.[SETTINGS_KEY] || {};
@@ -183,6 +207,7 @@ OBR.onReady(async () => {
   OBR.room.onMetadataChange(onRoster);
   OBR.party.onChange(requestMissing);
   setInterval(requestMissing, 15000);
+  setInterval(tidyStats, 60000);
 
   // ---- меню токенов ----
   OBR.contextMenu.create({

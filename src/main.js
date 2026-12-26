@@ -19,7 +19,7 @@ import { rollDie, rollFormula, leadingFormula, fmtMod } from "./dice.js";
 import {
   NS, LINK_KEY, ROLL_CHANNEL, CHAR_PREFIX, OLD_PARTY_PREFIX, OLD_STORE_KEY,
   getBuild, setBuild, removeBuild, getActive, setActive, legacyChars, rosterFrom, hpState,
-  SETTINGS_KEY, SESSION_KEY, STATS_PREFIX, newId, COMBAT_KEY,
+  SETTINGS_KEY, SESSION_KEY, STATS_PREFIX, newId, COMBAT_KEY, ROOM_LIMIT, byteSize, mergedMeta, statsCleanup,
 } from "./shared.js";
 import { combatants, startTurnActions, condText } from "./combat.js";
 import { loadShields, shieldBase, COMMON as COMMON_SHIELDS, SHIELD_RU, RU_GRADE, shieldStats, shieldAcBonus, blockSplit, hasShieldBlock, detectShields, shieldKnown, speedPenalties } from "./shields.js";
@@ -53,6 +53,7 @@ let stats = {}; // charId -> удача за текущую сессию (сум
 // чтобы броски игрока и ГМ за одного персонажа не затирали друг друга. Показываем сумму.
 const PAGE = Math.random().toString(36).slice(2, 8);
 let statShards = {}; // charId -> { окно: счётчик }
+const shardSeen = new Set(); // чьи счётчики этого окна уже видели в комнате
 const myStats = {}; // charId -> счётчик этого окна (он главный, в комнату только пишем)
 const emptyStats = () => ({ s: session.n, n: 0, sum: 0, n20: 0, n1: 0, ds: 0, de: 0 });
 function sumStats(charId) {
@@ -243,6 +244,11 @@ function readMeta(meta) {
     const [id, w = ""] = k.slice(STATS_PREFIX.length).split("~"); // "" — старый общий счётчик
     (statShards[id] ||= {})[w] = v;
   }
+  // Наш счётчик исчез из комнаты — его сложили в общий или сбросили: дальше считаем с нуля, чтобы не задвоить
+  for (const id of Object.keys(myStats)) {
+    if (statShards[id]?.[PAGE]) shardSeen.add(id);
+    else if (shardSeen.has(id)) { delete myStats[id]; shardSeen.delete(id); }
+  }
   stats = {};
   for (const id of new Set([...Object.keys(statShards), ...Object.keys(myStats)])) { const v = sumStats(id); if (v) stats[id] = v; }
   configure(settings.cloud);
@@ -262,6 +268,42 @@ function withPending(meta) {
   }
   return out;
 }
+/** Текст ошибки Owlbear: у неё бывает и message, и вложенное error.message */
+const errText = (e) => e?.error?.message || e?.message || e?.error?.name || String(e);
+let rawMeta = {}; // последние известные метаданные комнаты целиком (включая другие расширения)
+const kb = (n) => (n / 1024).toFixed(1).replace(".", ",");
+async function pushMeta(update) {
+  if (inOBR) return OBR.room.setMetadata(update);
+  const next = mergedMeta(localMeta, update);
+  if (byteSize(next) > (window.__metaLimit || Infinity)) throw new Error("Room metadata is over the limit");
+  Object.assign(localMeta, update);
+}
+/** Записать в комнату; если не помещается — убрать лишние счётчики, при сбое повторить */
+async function writeRoom(update) {
+  const limit = window.__metaLimit || ROOM_LIMIT;
+  const clean = (u) => ({ ...statsCleanup(mergedMeta(rawMeta, u), (k) => !k.endsWith("~" + PAGE), true), ...u });
+  let send = update;
+  if (byteSize(mergedMeta(rawMeta, update)) > limit * 0.95) send = clean(update);
+  try {
+    await pushMeta(send);
+  } catch (first) {
+    // сеть или ограничение частоты записей — перечитать комнату и попробовать ещё раз
+    await new Promise((r) => setTimeout(r, 700));
+    try {
+      rawMeta = inOBR ? await OBR.room.getMetadata() : { ...localMeta };
+      // пока ждали, эти же ключи могли записать заново — старое значение поверх нового не пишем
+      const fresh = Object.fromEntries(Object.entries(update).filter(([k, v]) => { const p = pending.get(k); return !p || p.v === JSON.stringify(v ?? null); }));
+      send = clean(fresh);
+      await pushMeta(send);
+    } catch (e) {
+      const size = byteSize(mergedMeta(rawMeta, send));
+      throw new Error(size > limit * 0.97
+        ? `в комнате кончилось место (${kb(size)} из ${kb(limit)} КБ). Что его занимает — вкладка ⚙, «Память комнаты»`
+        : errText(e) || errText(first));
+    }
+  }
+  rawMeta = mergedMeta(rawMeta, send);
+}
 let batch = null; // во время пакетной записи saveRec копит изменения сюда
 async function setMeta(update) {
   const t = Date.now();
@@ -269,11 +311,48 @@ async function setMeta(update) {
   if (inOBR) {
     // после окна защиты перечитать, чтобы не пропустить чужие изменения тех же ключей
     clearTimeout(setMeta.recheck);
-    setMeta.recheck = setTimeout(() => OBR.room.getMetadata().then((m) => { readMeta(withPending(m)); renderSoon(); }), 4200);
-    return OBR.room.setMetadata(update);
+    setMeta.recheck = setTimeout(() => OBR.room.getMetadata().then((m) => { rawMeta = m; readMeta(withPending(m)); renderSoon(); }), 4200);
   }
-  Object.assign(localMeta, update);
-  readMeta(localMeta);
+  try {
+    await writeRoom(update);
+  } catch (e) {
+    // не сохранилось: вернуть на экран то, что на самом деле в комнате, и сказать об этом
+    for (const k of Object.keys(update)) if (pending.get(k)?.t === t) pending.delete(k);
+    for (const k of Object.keys(update)) if (k.startsWith(STATS_PREFIX)) shardSeen.delete(k.slice(STATS_PREFIX.length).split("~")[0]);
+    readMeta(withPending(inOBR ? rawMeta : localMeta));
+    renderSoon();
+    console.error("PF2: запись в комнату", e);
+    throw e;
+  }
+  if (!inOBR) { rawMeta = { ...localMeta }; readMeta(localMeta); }
+}
+
+/** Записать и сообщить, если не вышло */
+const saveMeta = (update) => setMeta(update).catch((e) => notify("Не удалось сохранить в комнату: " + e.message, "ERROR"));
+
+/** Память комнаты: сколько из 16 КБ занято и чем */
+function renderRoomMemory() {
+  if (!isGM()) return "";
+  const limit = window.__metaLimit || ROOM_LIMIT;
+  const total = byteSize(rawMeta);
+  const groups = { "Персонажи": 0, "Кладбище": 0, "Счётчики бросков": 0, "Прочее в моде": 0, "Другие расширения Owlbear": 0 };
+  const chars = [];
+  for (const [k, v] of Object.entries(rawMeta)) {
+    const n = byteSize({ [k]: v });
+    if (k.startsWith(CHAR_PREFIX)) { groups["Персонажи"] += n; if (v) chars.push([v.name, n]); }
+    else if (k.startsWith(GRAVE_PREFIX)) groups["Кладбище"] += n;
+    else if (k.startsWith(STATS_PREFIX)) groups["Счётчики бросков"] += n;
+    else groups[k.startsWith(NS) ? "Прочее в моде" : "Другие расширения Owlbear"] += n;
+  }
+  const pct = Math.min(100, (total / limit) * 100);
+  const line = (t, n) => `<div class="feat"><span>${esc(t)}</span><span class="sp"></span>${kb(n)} КБ</div>`;
+  return `<details class="card" ${pct > 85 || ui.memOpen ? "open" : ""}><summary class="wname">Память комнаты: ${kb(total)} из ${kb(limit)} КБ</summary>
+    <div class="hpbar small bulkbar ${pct > 95 ? "over" : pct > 85 ? "enc" : ""}"><div class="fill" style="width:${pct}%"></div><span>${Math.round(pct)}%</span></div>
+    ${Object.entries(groups).filter(([, n]) => n).map(([t, n]) => line(t, n)).join("")}
+    <div class="muted small">Персонажи: ${chars.sort((a, b) => b[1] - a[1]).map(([t, n]) => `${esc(t)} ${kb(n)}`).join(", ") || "нет"}.</div>
+    <div class="row-actions"><button data-action="room-clean" title="Сложить счётчики бросков в один на персонажа и удалить счётчики прошлых сессий">Очистить лишнее</button></div>
+    <div class="muted small">Owlbear даёт 16 КБ на всю комнату, включая другие расширения. Когда место кончается, бой и изменения не сохраняются.
+      Больше всего места освободит удаление ненужных персонажей из комнаты и могил с кладбища.</div></details>`;
 }
 
 // ---------- облако ----------
@@ -574,7 +653,7 @@ function removeFromRoom(id, dropLocal) {
   delete roster[id];
   if (dropLocal) removeBuild(id);
   delete myStats[id];
-  setMeta({ [CHAR_PREFIX + id]: undefined, ...statKeys([id]) });
+  saveMeta({ [CHAR_PREFIX + id]: undefined, ...statKeys([id]) });
   render();
 }
 
@@ -697,7 +776,7 @@ function clearHistory() {
         if ((!kind || kind === "roll") && (!sessionVal || Number(sessionVal) === session.n)) {
           const ids = all ? [...new Set([...Object.keys(statShards), ...Object.keys(myStats)])] : [rec.id];
           for (const id of ids) delete myStats[id];
-          setMeta(statKeys(ids));
+          saveMeta(statKeys(ids));
         }
         notify(`Удалено записей: ${n ?? 0}`, "SUCCESS");
         loadHistory(rec, true);
@@ -1144,7 +1223,7 @@ function bury(id) {
   graves[id] = entry;
   ui.bury = null; ui.tab = "grave";
   if (activeRec()?.id === id) setActive(Object.keys(roster)[0] || null);
-  setMeta({ [GRAVE_PREFIX + id]: entry, [CHAR_PREFIX + id]: undefined });
+  saveMeta({ [GRAVE_PREFIX + id]: entry, [CHAR_PREFIX + id]: undefined });
   sendRollFor(null, `🪦 ${entry.name} покоится на кладбище${cause ? ` — ${cause}` : ""}${epitaph ? `. «${epitaph}»` : ""}`, "ERROR");
   render();
 }
@@ -1161,7 +1240,7 @@ function revive(id) {
     rec.st.conds = k;
     delete graves[id];
     roster[id] = rec;
-    setMeta({ [CHAR_PREFIX + id]: rec, [GRAVE_PREFIX + id]: undefined });
+    saveMeta({ [CHAR_PREFIX + id]: rec, [GRAVE_PREFIX + id]: undefined });
     logEvent("state", "✨ Воскрешён", null, rec);
     sendRollFor(rec, `✨ ${rec.name} возвращается из мёртвых!`, "SUCCESS");
     render();
@@ -3105,10 +3184,19 @@ function setCombat(next) {
 function startCombat() {
   const next = { id: newId(), round: 0, turn: null, npcs: [] };
   combat = next;
-  setMeta({ [COMBAT_KEY]: next, [SESSION_KEY]: { ...session, fights: (session.fights || 0) + 1 } });
-  // Персонажи, выданные игрокам, сразу участвуют; инициативу бросают сами
-  for (const rec of Object.values(roster)) if (rec.owner) joinCombat(rec.id);
-  sendRollFor(null, "⚔ Бой! Бросайте инициативу", "WARNING");
+  // Персонажи, выданные игрокам, сразу участвуют; инициативу бросают сами. Всё одной записью
+  let update;
+  batch = {};
+  try {
+    for (const rec of Object.values(roster)) if (rec.owner) joinCombat(rec.id);
+  } finally {
+    update = batch;
+    batch = null;
+  }
+  render();
+  setMeta({ ...update, [COMBAT_KEY]: next, [SESSION_KEY]: { ...session, fights: (session.fights || 0) + 1 } })
+    .then(() => sendRollFor(null, "⚔ Бой! Бросайте инициативу", "WARNING"))
+    .catch((e) => notify("Бой не начался: " + e.message, "ERROR"));
 }
 
 function joinCombat(id, v = null) {
@@ -3674,7 +3762,7 @@ app.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { const k = fi
 
 // вне Owlbear — для проверки «чужих» перерисовок
 if (typeof window !== "undefined") window.__renderSoon = () => renderSoon();
-if (typeof window !== "undefined" && !inOBR) window.__ctx = ctx; // для проверок вне Owlbear
+if (typeof window !== "undefined" && !inOBR) Object.assign(window, { __ctx: ctx, __meta: localMeta }); // для проверок вне Owlbear (__metaLimit — предел памяти комнаты в байтах)
 
 /** Перерисовка без потери фокуса в поле ввода */
 function renderSoon() {
@@ -3915,6 +4003,7 @@ function renderGMSettings() {
       </div>`;
   }
   return `
+    ${renderRoomMemory()}
     <div class="card"><label class="toggle"><input type="checkbox" data-action="fa-toggle" ${settings.freeArchetype ? "checked" : ""}/>
       Вариант «Свободный архетип»</label>
       <span class="muted small">Добавляет на вкладке «Черты» ячейки черт архетипа на чётных уровнях.</span></div>
@@ -4363,6 +4452,13 @@ app.addEventListener("click", (ev) => {
         if (val === null || val === defaultTraits(w.baseName)) delete s.wt[w.baseName]; else s.wt[w.baseName] = val;
       }, `Признаки «${w.name}»: ${val === null ? "из таблицы" : val || "нет"}`);
     }
+    case "room-clean": {
+      ui.memOpen = true;
+      const u = statsCleanup(rawMeta, (k) => !k.endsWith("~" + PAGE), true);
+      if (!Object.keys(u).length) return notify("Лишнего нет: счётчики уже сложены");
+      const before = byteSize(rawMeta);
+      return saveMeta(u).then(() => { render(); notify(`Освобождено ${kb(before - byteSize(rawMeta))} КБ`, "SUCCESS"); });
+    }
     case "combat-start": return startCombat();
     case "combat-next": return nextTurn();
     case "combat-end":
@@ -4403,7 +4499,7 @@ app.addEventListener("click", (ev) => {
     case "grave-revive": return revive(d.rec);
     case "grave-forget": {
       const g = graves[d.rec];
-      return askConfirm(`Убрать могилу ${g?.name} с кладбища насовсем?`, "Убрать", () => { delete graves[d.rec]; setMeta({ [GRAVE_PREFIX + d.rec]: undefined }); render(); });
+      return askConfirm(`Убрать могилу ${g?.name} с кладбища насовсем?`, "Убрать", () => { delete graves[d.rec]; saveMeta({ [GRAVE_PREFIX + d.rec]: undefined }); render(); });
     }
     case "grave-epi": ui.graveEdit = d.rec; return render();
     case "grave-epi-cancel": ui.graveEdit = null; return render();
@@ -4412,7 +4508,7 @@ app.addEventListener("click", (ev) => {
       if (!g) return;
       const v = { ...g, epitaph: document.getElementById("graveEpi")?.value.trim() || "" };
       graves[d.rec] = v; ui.graveEdit = null;
-      setMeta({ [GRAVE_PREFIX + d.rec]: v });
+      saveMeta({ [GRAVE_PREFIX + d.rec]: v });
       return render();
     }
     case "stats-sync": {
@@ -4420,7 +4516,7 @@ app.addEventListener("click", (ev) => {
       if (!h || h.charId !== d.rec) return;
       const v = { s: session.n, n: h.n, sum: h.sum, n20: h.n20, n1: h.n1, ds: h.ds, de: h.de };
       myStats[d.rec] = v; statShards[d.rec] = {}; stats[d.rec] = v;
-      setMeta({ ...statKeys([d.rec]), [`${STATS_PREFIX}${d.rec}~${PAGE}`]: v }); // одной записью: старые счётчики удалить, этот записать
+      saveMeta({ ...statKeys([d.rec]), [`${STATS_PREFIX}${d.rec}~${PAGE}`]: v }); // одной записью: старые счётчики удалить, этот записать
       notify("Счётчик удачи сверен с историей", "SUCCESS");
       return render();
     }
@@ -4445,11 +4541,11 @@ app.addEventListener("click", (ev) => {
     case "lib-load": return loadLibrary();
     case "new-session": {
       return askConfirm(`Начать сессию №${session.n + 1}? Счётчики удачи обнулятся (история бросков сохранится).`, "Начать",
-        () => setMeta({ [SESSION_KEY]: { n: session.n + 1, started: Date.now(), prev: session.started || null } }).then(render));
+        () => saveMeta({ [SESSION_KEY]: { n: session.n + 1, started: Date.now(), prev: session.started || null } }).then(render));
     }
     case "undo-session": {
       return askConfirm(`Вернуться к сессии №${session.n - 1}? Счётчики удачи той сессии вернутся, если в новой ещё не было бросков.`, "Вернуть",
-        () => setMeta({ [SESSION_KEY]: { n: session.n - 1, started: session.prev || session.started } }).then(render));
+        () => saveMeta({ [SESSION_KEY]: { n: session.n - 1, started: session.prev || session.started } }).then(render));
     }
     case "import-text":
       try { addCharacter(document.getElementById("pbText").value); }
@@ -4591,8 +4687,9 @@ if (inOBR) {
     OBR.party.onChange((pl) => { ctx.players = pl; if (ui.tab === "chars") render(); });
 
     const meta = await OBR.room.getMetadata();
+    rawMeta = meta;
     readMeta(meta);
-    OBR.room.onMetadataChange((m) => { readMeta(withPending(m)); renderSoon(); });
+    OBR.room.onMetadataChange((m) => { rawMeta = m; readMeta(withPending(m)); renderSoon(); });
 
     // Уборка ключей формата 1.x
     if (isGM()) {
